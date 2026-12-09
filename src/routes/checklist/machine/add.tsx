@@ -62,6 +62,28 @@ const CAL_FIELDS     = ['calibrationDueDate']
 
 const maintenanceRounds = (p: string) => p === '3 MONTH' ? 4 : p === '6 MONTH' ? 2 : 0
 
+// ─── Date helpers ─────────────────────────────────────────────────────────────
+// ไม่ใช้ toISOString(): เป็น UTC → Date เที่ยงคืนเวลาไทยจะกลายเป็นวันก่อนหน้า
+
+/** แปลงค่าวันที่ (string / Date / [y,m,d]) เป็น 'YYYY-MM-DD' ตามเวลาเครื่อง */
+function toDateString(val: unknown): string {
+  if (!val) return ''
+  if (Array.isArray(val)) {
+    const [y, m, d] = val as number[]
+    return y && m && d ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : ''
+  }
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return ''
+    return `${val.getFullYear()}-${String(val.getMonth() + 1).padStart(2, '0')}-${String(val.getDate()).padStart(2, '0')}`
+  }
+  const s = String(val).trim()
+  return s.includes('T') ? s.split('T')[0] : s
+}
+/** สำหรับ field ที่ backend เป็น LocalDate */
+const toLocalDate     = (val: unknown): string | null => toDateString(val) || null
+/** สำหรับ field ที่ backend เป็น LocalDateTime (MachineDTO.warrantyExpireDate) */
+const toLocalDateTime = (val: unknown): string | null => { const d = toDateString(val); return d ? `${d}T00:00:00` : null }
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function ReadOnlyField({ label, value }: { label: string; value?: string | null }) {
@@ -398,10 +420,6 @@ function RouteComponent({ data }: any) {
     { value: 'PASS', label: t('status_pass') },
     { value: 'FAIL', label: t('status_not_pass') },
   ]
-  const calibrationStatusOptions = [
-    { value: 'ON TIME', label: t('status_on_time') },
-    { value: 'OVERDUE', label: t('status_overdue') },
-  ]
   const yesNoOptions = [{ value: 'YES', label: t('yes') }, { value: 'NO', label: t('no') }]
   const isNewOptions = [
     { value: 'YES', label: t('is_new_yes') },
@@ -414,10 +432,13 @@ function RouteComponent({ data }: any) {
     department: '', businessUnit: '', responsible: '', responsibleName: '',
     supervisor: '', supervisorName: '', manager: '', managerName: '',
     machineStatus: '', resetPeriod: '', certificatePeriod: '', registerId: '',
-    registerDate: '', maintenancePeriod: '',
+    registerDate: '', note: '', maintenancePeriod: '',
     maintenance1: '', maintenance2: '', maintenance3: '', maintenance4: '',
-    calibrationDueDate: '', certificateDate: '', result: '', criteria: '',
-    measuringRange: '', accuracy: '', calibrationRange: '', calibrationStatus: '',
+    // ── calibration (ตรงกับ calibration_record) ──
+    calibrationDueDate: '', calibrationStartDate: '', certificateDate: '',
+    calibrationBy: '', result: '', mpe: '', internalMpe: '', maxRepeatability: '',
+    resolution: '', minCapacity: '', maxCapacity: '', mpeRefer: '', referStandard: '',
+    correctionFactor: '', measurementRange: '', calibrationRemark: '',
     hasWarranty: '', warrantyNote: '', warrantyExpireDate: '',
     isNew: '',
     // ── ได้จาก machine_type ที่เลือก ──
@@ -567,24 +588,36 @@ function RouteComponent({ data }: any) {
           const items = typeof d.maintenance === 'string' ? JSON.parse(d.maintenance) : d.maintenance
           if (items?.length >= 4) maintenancePeriod = '3 MONTH'
           else if (items?.length >= 2) maintenancePeriod = '6 MONTH'
-          if (items?.[0]?.dueDate) maintenance1 = items[0].dueDate.split('T')[0]
-          if (items?.[1]?.dueDate) maintenance2 = items[1].dueDate.split('T')[0]
-          if (items?.[2]?.dueDate) maintenance3 = items[2].dueDate.split('T')[0]
-          if (items?.[3]?.dueDate) maintenance4 = items[3].dueDate.split('T')[0]
+          maintenance1 = toDateString(items?.[0]?.dueDate)
+          maintenance2 = toDateString(items?.[1]?.dueDate)
+          maintenance3 = toDateString(items?.[2]?.dueDate)
+          maintenance4 = toDateString(items?.[3]?.dueDate)
         } catch {}
       }
 
-      let calibrationDueDate = '', certificateDate = '', result = '', criteria = '',
-          measuringRange = '', accuracy = '', calibrationRange = '', calibrationStatus = ''
+      // calibration ใน register เป็น JSON — รองรับทั้งชื่อ field ใหม่ (ตาม calibration_record) และชื่อเก่า
+      let cal: Record<string, string> = {}
       if (d.calibration) {
         try {
           const items = typeof d.calibration === 'string' ? JSON.parse(d.calibration) : d.calibration
-          const c = items?.[0]
-          if (c) {
-            calibrationDueDate = c.dueDate?.split('T')[0] ?? ''
-            certificateDate    = c.certificateDate?.split('T')[0] ?? ''
-            result = c.results ?? ''; criteria = c.criteria ?? ''; measuringRange = c.measuringRange ?? ''
-            accuracy = c.accuracy ?? ''; calibrationRange = c.calibrationRange ?? ''; calibrationStatus = c.calibrationStatus ?? ''
+          const c = Array.isArray(items) ? items[0] : items
+          if (c) cal = {
+            calibrationDueDate:   toDateString(c.dueDate),
+            calibrationStartDate: toDateString(c.startDate),
+            certificateDate:      toDateString(c.certificateDate),
+            calibrationBy:        c.calibrationBy    ?? '',
+            result:               c.result           ?? c.results ?? '',
+            mpe:                  c.mpe              ?? '',
+            internalMpe:          c.internalMpe      ?? '',
+            maxRepeatability:     c.maxRepeatability ?? '',
+            resolution:           c.resolution       ?? '',
+            minCapacity:          c.minCapacity      ?? '',
+            maxCapacity:          c.maxCapacity      ?? '',
+            mpeRefer:             c.mpeRefer         ?? '',
+            referStandard:        c.referStandard    ?? '',
+            correctionFactor:     c.correctionFactor ?? '',
+            measurementRange:     c.measurementRange ?? c.measuringRange ?? '',
+            calibrationRemark:    c.remark           ?? '',
           }
         } catch {}
       }
@@ -637,11 +670,11 @@ function RouteComponent({ data }: any) {
         serialNumber: d.serialNumber || '', department: d.department || '', businessUnit,
         responsible: d.responsibleId ? String(d.responsibleId) : '', responsibleName: d.responsibleName || '',
         supervisor: supId, supervisorName: supName, manager: mgrId, managerName: mgrName,
-        registerId: String(id), registerDate: new Date().toISOString().split('T')[0],
+        registerId: String(id), registerDate: toDateString(new Date()),
         maintenancePeriod, maintenance1, maintenance2, maintenance3, maintenance4,
-        calibrationDueDate, certificateDate, result, criteria, measuringRange, accuracy, calibrationRange, calibrationStatus,
+        ...cal,
         hasWarranty: d.hasWarranty || '', warrantyNote: d.warrantyNote || '',
-        warrantyExpireDate: d.warrantyExpireDate ? d.warrantyExpireDate.split('T')[0] : '',
+        warrantyExpireDate: toDateString(d.warrantyExpireDate),
         // สร้างจาก register → ใช้ค่าที่เลือกไว้ใน register (เครื่องเดียวกัน)
         isNew: d.isNew === true ? 'YES' : d.isNew === false ? 'NO' : '',
       }))
@@ -735,8 +768,6 @@ function RouteComponent({ data }: any) {
 
   // ─── Build DTO ─────────────────────────────────────────────────────────────
 
-  const formatDateToISO = (s: string) => { if (!s) return null; try { return new Date(s).toISOString() } catch { return null } }
-
   const buildMachineDTO = (resolvedImages: FileEntry[], resolvedInstrs: FileEntry[], resolvedWarranty: FileEntry[]) => {
     const toFileItem = (f: FileEntry) => ({
       fileName: f.fileName, fileUrl: f.fileUrl ?? toDisplayUrl(f),
@@ -744,23 +775,35 @@ function RouteComponent({ data }: any) {
     })
     const deptCode    = getDeptCode(formData.department)
     const machineCode = buildMachineCode()
+    // ชื่อ field ตรงกับ CalibrationDTO / calibration_record
     const calibrationDTO = formData.calibrationDueDate ? {
-      machineName: formData.name, dueDate: formatDateToISO(formData.calibrationDueDate),
-      certificateDate: formatDateToISO(formData.certificateDate),
-      results: formData.result || null, criteria: formData.criteria || null,
-      measuringRange: formData.measuringRange || null, accuracy: formData.accuracy || null,
-      calibrationRange: formData.calibrationRange || null, calibrationStatus: formData.calibrationStatus || null,
+      machineName:      formData.name,
+      dueDate:          toLocalDate(formData.calibrationDueDate),
+      startDate:        toLocalDate(formData.calibrationStartDate),
+      certificateDate:  toLocalDate(formData.certificateDate),
+      calibrationBy:    formData.calibrationBy     || null,
+      result:           formData.result            || null,
+      mpe:              formData.mpe               || null,
+      internalMpe:      formData.internalMpe       || null,
+      maxRepeatability: formData.maxRepeatability  || null,
+      resolution:       formData.resolution        || null,
+      minCapacity:      formData.minCapacity       || null,
+      maxCapacity:      formData.maxCapacity       || null,
+      mpeRefer:         formData.mpeRefer          || null,
+      referStandard:    formData.referStandard     || null,
+      correctionFactor: formData.correctionFactor  || null,
+      measurementRange: formData.measurementRange  || null,
+      remark:           formData.calibrationRemark || null,
     } : null
     const rounds = maintenanceRounds(formData.maintenancePeriod)
     const maintenanceList: any[] = []
     for (let i = 1; i <= rounds; i++) {
-      const dateValue = (formData as any)[`maintenance${i}`]
-      if (!dateValue) continue
-      const date = typeof dateValue === 'string' ? new Date(dateValue) : dateValue as Date
+      const due = toLocalDate((formData as any)[`maintenance${i}`])
+      if (!due) continue
       maintenanceList.push({
-        machineName: formData.name, years: date.getFullYear().toString(), round: i,
-        dueDate: formatDateToISO(date.toISOString()), status: 'On Time',
-        planDate: null, resultDate: null, maintenanceBy: null, note: null, attachment: null,
+        machineName: formData.name, years: due.slice(0, 4), round: i,
+        dueDate: due, status: 'On Time',
+        planDate: null, actualDate: null, maintenanceBy: null, note: null, attachment: null,
       })
     }
     const allImages   = resolvedImages.map(toFileItem)
@@ -769,7 +812,8 @@ function RouteComponent({ data }: any) {
     return {
       machineName: formData.name, machineCode,
       brand: formData.brand || null, model: formData.model || null, serialNumber: formData.serialNumber || null,
-      department: deptCode || null, businessUnit: formData.businessUnit || null, isCalibration: !!calibrationDTO,
+      department: deptCode || null, businessUnit: formData.businessUnit || null,
+      // isCalibration ไม่ส่งแล้ว — ใช้ machine_type.is_calibration แทน
       responsiblePersonId:   formData.responsible ? Number(formData.responsible) : null,
       responsiblePersonName: formData.responsibleName || null,
       supervisorId:          formData.supervisor  ? Number(formData.supervisor)  : null,
@@ -780,14 +824,15 @@ function RouteComponent({ data }: any) {
       groups: formData.machineGroup || null, machineTypeId: formData.machineTypeId || null,
       machineTypeName: formData.machineType || null, maintenancePeriod: formData.maintenancePeriod || null,
       certificatePeriod: formData.certificatePeriod || null, resetPeriod: formData.resetPeriod || null,
-      registerId: formData.registerId || null, registerDate: formatDateToISO(formData.registerDate),
+      registerId: formData.registerId || null, registerDate: toLocalDate(formData.registerDate),
       calibration: calibrationDTO, maintenanceList: maintenanceList.length ? maintenanceList : null,
       image:           allImages.length ? JSON.stringify(allImages) : null,
       workInstruction: allInstrs.length ? JSON.stringify(allInstrs) : null,
-      note: refId ? `REF:REGISTER-${refId}` : null,
+      // backend เขียนทับ note เป็น REF:REGISTER-<id> เมื่อมี registerId
+      note: refId ? `REF:REGISTER-${refId}` : (formData.note.trim() || null),
       hasWarranty: formData.hasWarranty || null,
       warrantyNote: formData.hasWarranty === 'YES' ? (formData.warrantyNote || null) : null,
-      warrantyExpireDate: formData.hasWarranty === 'YES' ? formatDateToISO(formData.warrantyExpireDate) : null,
+      warrantyExpireDate: formData.hasWarranty === 'YES' ? toLocalDateTime(formData.warrantyExpireDate) : null,
       warrantyFiles: formData.hasWarranty === 'YES' && allWarranty.length ? JSON.stringify(allWarranty) : null,
       isNew: formData.isNew === 'YES',
     }
@@ -1133,6 +1178,18 @@ function RouteComponent({ data }: any) {
             <TextField id="certificatePeriod" label={t('certificate_period')} value={formData.certificatePeriod} onChange={v => handleInputChange('certificatePeriod', v)} />
             {refId && <TextField id="registerDate" label={t('register_date')} value={formData.registerDate} onChange={() => {}} />}
           </div>
+          {!refId && (
+            <div className="space-y-1.5">
+              <label className="text-sm font-medium">{t('note')}</label>
+              <textarea
+                value={formData.note}
+                onChange={e => handleInputChange('note', e.target.value)}
+                rows={3}
+                placeholder={t('note')}
+                className="w-full border border-border rounded-lg px-3 py-2.5 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+              />
+            </div>
+          )}
           <div className="border rounded-lg p-4 space-y-4 bg-muted/30">
             <p className="text-sm font-semibold">{t('warranty')}</p>
             <SingleSelectField id="hasWarranty" label={t('has_warranty')} value={[formData.hasWarranty]}
@@ -1203,15 +1260,22 @@ function RouteComponent({ data }: any) {
               <DatePickerField id="calibrationDueDate" label={t('calibration_due_date')} value={formData.calibrationDueDate} onChange={d => handleInputChange('calibrationDueDate', d)} />
               <FieldError name="calibrationDueDate" />
             </div>
+            <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => handleInputChange('calibrationStartDate', d)} />
             <DatePickerField id="certificateDate" label={t('certificate_date')} value={formData.certificateDate} onChange={d => handleInputChange('certificateDate', d)} />
-            <SingleSelectField id="result" label={t('results')} value={[formData.result]}
+            <SingleSelectField id="result" label={tt('result', 'ผลการสอบเทียบ')} value={formData.result ? [formData.result] : []}
               onChange={v => handleInputChange('result', v[0] || '')} options={resultOptions} />
-            <TextField id="criteria"         label={t('criteria')}          value={formData.criteria}         onChange={v => handleInputChange('criteria', v)} />
-            <TextField id="measuringRange"   label={t('measuring_range')}   value={formData.measuringRange}   onChange={v => handleInputChange('measuringRange', v)} />
-            <TextField id="calibrationRange" label={t('calibration_range')} value={formData.calibrationRange} onChange={v => handleInputChange('calibrationRange', v)} />
-            <TextField id="accuracy"         label={t('accuracy')}          value={formData.accuracy}         onChange={v => handleInputChange('accuracy', v)} />
-            <SingleSelectField id="calibrationStatus" label={t('calibration_status')} value={[formData.calibrationStatus]}
-              onChange={v => handleInputChange('calibrationStatus', v[0] || '')} options={calibrationStatusOptions} />
+            <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => handleInputChange('calibrationBy', v)} />
+            <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => handleInputChange('measurementRange', v)} />
+            <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => handleInputChange('minCapacity', v)} />
+            <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => handleInputChange('maxCapacity', v)} />
+            <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => handleInputChange('resolution', v)} />
+            <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => handleInputChange('maxRepeatability', v)} />
+            <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => handleInputChange('mpe', v)} />
+            <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => handleInputChange('internalMpe', v)} />
+            <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => handleInputChange('mpeRefer', v)} />
+            <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => handleInputChange('referStandard', v)} />
+            <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => handleInputChange('correctionFactor', v)} />
+            <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => handleInputChange('calibrationRemark', v)} />
           </div>
         </div>
       )

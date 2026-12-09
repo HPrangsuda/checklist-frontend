@@ -45,6 +45,20 @@ interface QuestionOption {
   isChoice:    boolean
 }
 
+/** maintenance_record ที่มีอยู่ของแต่ละรอบ — ใช้กันสร้างซ้ำ / กันข้อมูลรอบเดิมหาย */
+interface MaintRoundInfo {
+  id:            number
+  round:         number
+  years?:        string | null
+  dueDate?:      string
+  planDate?:     string | null
+  actualDate?:   string | null
+  status?:       string | null
+  maintenanceBy?: string | null
+  note?:         string | null
+  attachment?:   string | null
+}
+
 type MachineEditSearch = { id: number; step?: string }
 
 const ACTIVE_STATUSES = ['OPERATIONAL', 'UNDER MAINTENANCE'] as const
@@ -79,6 +93,15 @@ function toDateString(val: unknown): string {
 
 function toISOPreservingDate(val: unknown): string | null {
   return toDateString(val) || null
+}
+
+/** วันที่วันนี้ตามเวลาเครื่อง (ไม่ใช้ toISOString เพราะเป็น UTC → ก่อน 7 โมงจะได้วันของเมื่อวาน) */
+const todayLocal = () => toDateString(new Date())
+
+/** MachineDTO.warrantyExpireDate เป็น LocalDateTime → ต้องส่งมีเวลา */
+const toLocalDateTime = (val: unknown): string | null => {
+  const d = toDateString(val)
+  return d ? `${d}T00:00:00` : null
 }
 
 // ─── Route ────────────────────────────────────────────────────────────────────
@@ -567,17 +590,20 @@ function MachineEdit() {
     { value: '6 MONTH', label: t('maintenance_6_month') },
     { value: '3 MONTH', label: t('maintenance_3_month') },
   ]
+  // ถ้ายังไม่มี key แปลภาษา ให้ใช้ข้อความสำรอง
+  const tt = (key: string, fallback: string) => { const v = t(key); return v && v !== key ? v : fallback }
+
   const resultOptions = [
     { value: 'PASS', label: t('status_pass')     },
     { value: 'FAIL', label: t('status_not_pass') },
   ]
-  const calibrationStatusOptions = [
-    { value: 'ON TIME', label: t('status_on_time') },
-    { value: 'OVERDUE', label: t('status_overdue') },
-  ]
   const isNewOptions = [
     { value: 'YES', label: t('is_new_yes') },
     { value: 'NO',  label: t('is_new_no')  },
+  ]
+  const yesNoOptions = [
+    { value: 'YES', label: tt('yes', 'มี')    },
+    { value: 'NO',  label: tt('no',  'ไม่มี') },
   ]
 
   // รหัสแผนกจริงของเครื่อง (formData.department เก็บชื่อแผนกไว้แสดงผล)
@@ -601,34 +627,48 @@ function MachineEdit() {
   const [maintDeletingIds,      setMaintDeletingIds]      = useState<number[]>([])
 
   const [calibrationId, setCalibrationId] = useState<number | null>(null)
+  const [maintRounds,   setMaintRounds]   = useState<Record<number, MaintRoundInfo>>({})
 
-  const [imageFiles, setImageFiles] = useState<FileEntry[]>([])
-  const [instrFiles, setInstrFiles] = useState<FileEntry[]>([])
-  const [isUploadingImages, setIsUploadingImages] = useState(false)
-  const [isUploadingInstr,  setIsUploadingInstr]  = useState(false)
+  const [imageFiles,    setImageFiles]    = useState<FileEntry[]>([])
+  const [instrFiles,    setInstrFiles]    = useState<FileEntry[]>([])
+  const [warrantyFiles, setWarrantyFiles] = useState<FileEntry[]>([])
+  const [isUploadingImages,   setIsUploadingImages]   = useState(false)
+  const [isUploadingInstr,    setIsUploadingInstr]    = useState(false)
+  const [isUploadingWarranty, setIsUploadingWarranty] = useState(false)
 
-  const imageUploadingSet = useRef<Set<string>>(new Set())
-  const instrUploadingSet = useRef<Set<string>>(new Set())
-  const imageTimeoutRef   = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const instrTimeoutRef   = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const imageFilesRef     = useRef<FileEntry[]>([])
-  const instrFilesRef     = useRef<FileEntry[]>([])
-  useEffect(() => { imageFilesRef.current = imageFiles }, [imageFiles])
-  useEffect(() => { instrFilesRef.current = instrFiles }, [instrFiles])
+  const imageUploadingSet    = useRef<Set<string>>(new Set())
+  const instrUploadingSet    = useRef<Set<string>>(new Set())
+  const warrantyUploadingSet = useRef<Set<string>>(new Set())
+  const imageTimeoutRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const instrTimeoutRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const warrantyTimeoutRef   = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const imageFilesRef        = useRef<FileEntry[]>([])
+  const instrFilesRef        = useRef<FileEntry[]>([])
+  const warrantyFilesRef     = useRef<FileEntry[]>([])
+  useEffect(() => { imageFilesRef.current    = imageFiles    }, [imageFiles])
+  useEffect(() => { instrFilesRef.current    = instrFiles    }, [instrFiles])
+  useEffect(() => { warrantyFilesRef.current = warrantyFiles }, [warrantyFiles])
 
   const [formData, setFormData] = useState({
-    name: '', machineCode: '', brand: '', model: '', serialNumber: '',
+    name: '', machineCode: '', machineNumber: '', brand: '', model: '', serialNumber: '',
     machineGroup: '', machineGroupId: '', machineType: '', machineTypeId: '',
     department: '', maintenancePeriod: '',
     maintenance1: '', maintenance2: '', maintenance3: '', maintenance4: '',
-    calibrationDueDate: '', certificateDate: '',
-    results: '', criteria: '', measuringRange: '', accuracy: '', calibrationRange: '',
+    // ── calibration (ตรงกับ calibration_record) ──
+    certificatePeriod: '',
+    calibrationDueDate: '', calibrationStartDate: '', certificateDate: '',
+    calibrationBy: '', result: '', mpe: '', internalMpe: '', maxRepeatability: '',
+    resolution: '', minCapacity: '', maxCapacity: '', mpeRefer: '', referStandard: '',
+    correctionFactor: '', measurementRange: '', calibrationRemark: '',
+    // ── people ──
     responsible: '', responsibleName: '',
     supervisor:  '', supervisorName:  '',
     manager:     '', managerName:     '',
-    machineStatus: '', resetPeriod: '', note: '', calibrationStatus: '',
+    machineStatus: '', resetPeriod: '', note: '',
     cancelDate: '', reasonCancel: '',
     isNew: '',
+    // ── warranty ──
+    hasWarranty: '', warrantyNote: '', warrantyExpireDate: '',
   })
 
   // ── Load machine data ─────────────────────────────────────────────────────
@@ -643,24 +683,42 @@ function MachineEdit() {
     try {
       setImageFiles(parseFiles(machineData.image))
       setInstrFiles(parseFiles(machineData.workInstruction))
+      setWarrantyFiles(parseFiles(machineData.warrantyFiles))
 
+      // maintenance: เอาเฉพาะที่ไม่ถูกยกเลิก แล้วเลือกปีล่าสุดของแต่ละรอบ
       const maintenanceData: Record<string, string> = {}
-      const maintList = machineData.maintenanceRecords ?? machineData.maintenanceList ?? []
+      const rounds: Record<number, MaintRoundInfo> = {}
+      const maintList = machineData.maintenanceRecords ?? []
       if (Array.isArray(maintList)) {
-        ;[...maintList]
-          .sort((a: any, b: any) => (a.round ?? 0) - (b.round ?? 0))
-          .forEach((m: any, i: number) => {
-            if (m.dueDate) maintenanceData[`maintenance${i + 1}`] = toDateString(m.dueDate)
+        maintList
+          .filter((m: any) => !m.isCanceled && m.round)
+          .forEach((m: any) => {
+            const prev = rounds[m.round]
+            const newer = !prev
+              || String(m.years ?? '') > String(prev.years ?? '')
+              || (String(m.years ?? '') === String(prev.years ?? '') && m.id > prev.id)
+            if (newer) rounds[m.round] = {
+              id: m.id, round: m.round, years: m.years,
+              dueDate:    toDateString(m.dueDate),
+              planDate:   toDateString(m.planDate)   || null,
+              actualDate: toDateString(m.actualDate) || null,
+              status: m.status ?? null, maintenanceBy: m.maintenanceBy ?? null,
+              note: m.note ?? null, attachment: m.attachment ?? null,
+            }
           })
+        Object.values(rounds).forEach(r => { if (r.dueDate) maintenanceData[`maintenance${r.round}`] = r.dueDate })
       }
+      setMaintRounds(rounds)
 
-      const calList = machineData.calibrationRecords ?? machineData.calibration ?? []
-      const cal = Array.isArray(calList) ? (calList[0] ?? {}) : (calList ?? {})
-      if (cal?.id) setCalibrationId(cal.id)
+      // calibration: record ล่าสุดที่ยังไม่ถูกยกเลิก (backend เรียง id DESC มาแล้ว)
+      const calList: any[] = Array.isArray(machineData.calibrationRecords) ? machineData.calibrationRecords : []
+      const cal: any = calList.find(c => !c.isCanceled) ?? {}
+      setCalibrationId(cal?.id ?? null)
 
       setFormData({
         name:              machineData.machineName           ?? '',
         machineCode:       machineData.machineCode           ?? '',
+        machineNumber:     machineData.machineNumber         ?? '',
         brand:             machineData.brand                 ?? '',
         model:             machineData.model                 ?? '',
         serialNumber:      machineData.serialNumber          ?? '',
@@ -674,13 +732,23 @@ function MachineEdit() {
         maintenance2:      toDateString(maintenanceData.maintenance2),
         maintenance3:      toDateString(maintenanceData.maintenance3),
         maintenance4:      toDateString(maintenanceData.maintenance4),
-        calibrationDueDate:  toDateString(cal.calibrationDueDate ?? cal.dueDate),
-        certificateDate:     toDateString(cal.certificateDate),
-        results:             cal.results                     ?? '',
-        criteria:            cal.criteria                    ?? '',
-        measuringRange:      cal.measuringRange              ?? '',
-        accuracy:            cal.accuracy                    ?? '',
-        calibrationRange:    cal.calibrationRange            ?? '',
+        certificatePeriod:    machineData.certificatePeriod  ?? '',
+        calibrationDueDate:   toDateString(cal.dueDate),
+        calibrationStartDate: toDateString(cal.startDate),
+        certificateDate:      toDateString(cal.certificateDate),
+        calibrationBy:        cal.calibrationBy              ?? '',
+        result:               cal.result                     ?? '',
+        mpe:                  cal.mpe                        ?? '',
+        internalMpe:          cal.internalMpe                ?? '',
+        maxRepeatability:     cal.maxRepeatability           ?? '',
+        resolution:           cal.resolution                 ?? '',
+        minCapacity:          cal.minCapacity                ?? '',
+        maxCapacity:          cal.maxCapacity                ?? '',
+        mpeRefer:             cal.mpeRefer                   ?? '',
+        referStandard:        cal.referStandard              ?? '',
+        correctionFactor:     cal.correctionFactor           ?? '',
+        measurementRange:     cal.measurementRange           ?? '',
+        calibrationRemark:    cal.remark                     ?? '',
         responsible:      String(machineData.responsiblePersonId ?? ''),
         responsibleName:  machineData.responsiblePersonName  ?? '',
         supervisor:       String(machineData.supervisorId    ?? ''),
@@ -690,10 +758,12 @@ function MachineEdit() {
         machineStatus:    machineData.machineStatus          ?? '',
         resetPeriod:      machineData.resetPeriod            ?? '',
         note:             machineData.note                   ?? '',
-        calibrationStatus: cal.calibrationStatus             ?? '',
         cancelDate:       toDateString(machineData.cancelDate),
         reasonCancel:     machineData.reasonCancel           ?? '',
         isNew: machineData.isNew === true ? 'YES' : machineData.isNew === false ? 'NO' : '',
+        hasWarranty:        machineData.hasWarranty          ?? '',
+        warrantyNote:       machineData.warrantyNote         ?? '',
+        warrantyExpireDate: toDateString(machineData.warrantyExpireDate),
       })
     } catch (e) {
       console.error('Error loading machine data:', e)
@@ -898,8 +968,18 @@ function MachineEdit() {
     ))
   }
 
+  const handleWarrantyFilesChange = (files: File[]) => {
+    const realFiles = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
+    if (warrantyTimeoutRef.current) clearTimeout(warrantyTimeoutRef.current)
+    warrantyTimeoutRef.current = setTimeout(() => {
+      if (realFiles.length && !isUploadingWarranty)
+        handleFileUpload(realFiles, warrantyFilesRef, setWarrantyFiles, warrantyUploadingSet, setIsUploadingWarranty)
+    }, 100)
+  }
+
   const handleDeleteImage       = (fileId: string) => markForDelete(fileId, setImageFiles)
   const handleDeleteInstruction = (fileId: string) => markForDelete(fileId, setInstrFiles)
+  const handleDeleteWarranty    = (fileId: string) => markForDelete(fileId, setWarrantyFiles)
 
   const handleDownloadFile = (file: any) => {
     const fileName = file?.fileName ?? file?.name
@@ -929,7 +1009,7 @@ function MachineEdit() {
 
   // ─── Build DTO ─────────────────────────────────────────────────────────────
 
-  const buildMachineDTO = (resolvedImages: FileEntry[], resolvedInstrs: FileEntry[]) => {
+  const buildMachineDTO = (resolvedImages: FileEntry[], resolvedInstrs: FileEntry[], resolvedWarranty: FileEntry[]) => {
     const toFileJson = (files: FileEntry[]): string =>
       files.length
         ? JSON.stringify(files.map(f => ({
@@ -941,44 +1021,66 @@ function MachineEdit() {
           })))
         : ''
 
-    const nonActive  = isNonActiveStatus(formData.machineStatus)
-    const cancelDate = nonActive ? new Date().toISOString() : null
+    const nonActive    = isNonActiveStatus(formData.machineStatus)
+    const wasNonActive = isNonActiveStatus(machineData?.machineStatus ?? '')
+    // เครื่องที่ non-active อยู่แล้ว → คงวันยกเลิกเดิม, เพิ่งเปลี่ยนเป็น non-active → วันนี้
+    const cancelDate   = nonActive ? (wasNonActive && formData.cancelDate ? formData.cancelDate : todayLocal()) : null
+    // กลับมา active จาก OUT OF SERVICE → เริ่มรอบตรวจใหม่
+    const checkStatus  = nonActive ? 'OUT OF SERVICE' : (wasNonActive ? 'PENDING' : undefined)
 
+    // backend ลบเฉพาะรอบที่ยังไม่ทำ (actual_date IS NULL) แล้วสร้างใหม่จาก list นี้
+    // → ห้ามส่งรอบที่ทำเสร็จแล้ว (จะเกิดซ้ำ) และต้องส่งข้อมูลเดิมของรอบที่ยังไม่ทำกลับไปด้วย (ไม่งั้นหาย)
     const rounds = formData.maintenancePeriod === '3 MONTH' ? 4 : formData.maintenancePeriod === '6 MONTH' ? 2 : 0
     const maintenanceList: any[] = []
     for (let i = 1; i <= rounds; i++) {
-      const dateValue = (formData as any)[`maintenance${i}`] as string
-      if (!dateValue) continue
-      const iso = toISOPreservingDate(dateValue)
+      const existing = maintRounds[i]
+      if (existing?.actualDate) continue
+      const iso = toISOPreservingDate((formData as any)[`maintenance${i}`])
       if (!iso) continue
-      const d = new Date(iso)
       maintenanceList.push({
-        machineName: formData.name,
-        years:       d.getFullYear().toString(),
-        round:       i,
-        dueDate:     iso,
-        status:      'On Time',
-        planDate:    null, resultDate: null, maintenanceBy: null, note: null, attachment: null,
+        machineName:   formData.name,
+        years:         iso.slice(0, 4),
+        round:         i,
+        dueDate:       iso,
+        planDate:      existing?.planDate      ?? null,
+        actualDate:    null,
+        status:        existing?.status        ?? 'On Time',
+        maintenanceBy: existing?.maintenanceBy ?? null,
+        note:          existing?.note          ?? null,
+        attachment:    existing?.attachment    ?? null,
       })
     }
 
+    // ชื่อ field ตรงกับ CalibrationDTO / calibration_record
+    // หมายเหตุ: backend ใช้ COALESCE → ค่าว่าง (null) = คงค่าเดิม
     const calibrationDTO = formData.calibrationDueDate ? {
       ...(calibrationId ? { id: calibrationId } : {}),
-      machineName:       formData.name,
-      dueDate:           toISOPreservingDate(formData.calibrationDueDate),
-      certificateDate:   toISOPreservingDate(formData.certificateDate),
-      results:           formData.results           || null,
-      criteria:          formData.criteria          || null,
-      measuringRange:    formData.measuringRange    || null,
-      accuracy:          formData.accuracy          || null,
-      calibrationRange:  formData.calibrationRange  || null,
-      calibrationStatus: formData.calibrationStatus || null,
+      machineName:      formData.name,
+      dueDate:          toISOPreservingDate(formData.calibrationDueDate),
+      startDate:        toISOPreservingDate(formData.calibrationStartDate),
+      certificateDate:  toISOPreservingDate(formData.certificateDate),
+      calibrationBy:    formData.calibrationBy     || null,
+      result:           formData.result            || null,
+      mpe:              formData.mpe               || null,
+      internalMpe:      formData.internalMpe       || null,
+      maxRepeatability: formData.maxRepeatability  || null,
+      resolution:       formData.resolution        || null,
+      minCapacity:      formData.minCapacity       || null,
+      maxCapacity:      formData.maxCapacity       || null,
+      mpeRefer:         formData.mpeRefer          || null,
+      referStandard:    formData.referStandard     || null,
+      correctionFactor: formData.correctionFactor  || null,
+      measurementRange: formData.measurementRange  || null,
+      remark:           formData.calibrationRemark || null,
     } : null
+
+    const hasWarranty = formData.hasWarranty === 'YES'
 
     return {
       id,
       machineName:           formData.name,
       machineCode:           formData.machineCode,
+      machineNumber:         formData.machineNumber  || null,
       brand:                 formData.brand          || null,
       model:                 formData.model          || null,
       serialNumber:          formData.serialNumber   || null,
@@ -994,12 +1096,22 @@ function MachineEdit() {
       supervisorName:        formData.supervisorName  || null,
       managerName:           formData.managerName     || null,
       machineStatus:         formData.machineStatus   || null,
-      checkStatus:           nonActive ? 'OUT OF SERVICE' : undefined,
+      checkStatus,
       cancelDate,
       reasonCancel:          nonActive ? (formData.reasonCancel || null) : null,
       resetPeriod:           formData.resetPeriod       || null,
       maintenancePeriod:     formData.maintenancePeriod || null,
       note:                  formData.note              || null,
+      // ฟิลด์ที่ backend ไม่ได้ส่งค่าเดิมกลับ ต้องส่งไปเอง ไม่งั้นค่าในฐานข้อมูลถูกล้าง/ไม่ถูกต้อง
+      businessUnit:          machineData?.businessUnit  || null,
+      registerId:            machineData?.registerId    || null,
+      registerDate:          toISOPreservingDate(machineData?.registerDate),
+      certificatePeriod:     formData.certificatePeriod || null,
+      // warranty: backend ตั้ง warranty_note/expire/files = null ถ้า hasWarranty ≠ 'YES'
+      hasWarranty:           formData.hasWarranty || null,
+      warrantyNote:          hasWarranty ? (formData.warrantyNote || null) : null,
+      warrantyExpireDate:    hasWarranty ? toLocalDateTime(formData.warrantyExpireDate) : null,
+      warrantyFiles:         hasWarranty ? (toFileJson(resolvedWarranty) || null) : null,
       image:           toFileJson(resolvedImages),
       workInstruction: toFileJson(resolvedInstrs),
       maintenanceList:  maintenanceList.length ? maintenanceList : null,
@@ -1021,8 +1133,13 @@ function MachineEdit() {
     try {
       const imagesToDelete = imageFiles.filter(f => f._markedForDelete)
       const instrsToDelete = instrFiles.filter(f => f._markedForDelete)
+      // ไม่มีประกันแล้ว → backend ล้าง warranty_files ทิ้ง จึงลบไฟล์ทั้งหมดบน disk ด้วย
+      const warrantyToDelete = formData.hasWarranty === 'YES'
+        ? warrantyFiles.filter(f => f._markedForDelete)
+        : warrantyFiles
       const activeImages   = activeFiles(imageFiles)
       const activeInstrs   = activeFiles(instrFiles)
+      const activeWarranty = activeFiles(warrantyFiles)
 
       const deleteResults = await Promise.allSettled([
         ...imagesToDelete.map(f =>
@@ -1033,12 +1150,18 @@ function MachineEdit() {
           api.delete(`/api/files/delete/${encodeURIComponent(f.fileName)}`)
             .catch(err => console.warn('Failed to delete instruction from disk:', f.fileName, err))
         ),
+        ...warrantyToDelete.map(f =>
+          api.delete(`/api/files/delete/${encodeURIComponent(f.fileName)}`)
+            .catch(err => console.warn('Failed to delete warranty file from disk:', f.fileName, err))
+        ),
       ])
 
       const failedDeletes = deleteResults.filter(r => r.status === 'rejected').length
       if (failedDeletes > 0) console.warn(`${failedDeletes} file(s) could not be deleted from disk`)
 
-      await api.put('/api/machine/update', buildMachineDTO(activeImages, activeInstrs))
+      // backend ตอบ 200 แม้ validate ไม่ผ่าน (success=false) → ต้องเช็กเอง
+      const res: any = await api.put('/api/machine/update', buildMachineDTO(activeImages, activeInstrs, activeWarranty))
+      if (res?.success === false) throw new Error(res?.message || res?.code || 'Update failed')
       await api.post(`/api/machine/${id}/sync-to-lark`)
 
       toast.success(t('machine_updated'))
@@ -1212,6 +1335,24 @@ function MachineEdit() {
     </div>
   )
 
+  // ─── Maintenance round (รอบที่ทำเสร็จแล้วแก้ไม่ได้) ─────────────────────────
+
+  const renderMaintRound = (round: 1 | 2 | 3 | 4) => {
+    const key      = `maintenance${round}` as const
+    const existing = maintRounds[round]
+    if (existing?.actualDate) {
+      return (
+        <ReadOnlyField
+          label={`${t(`round_${round}`)} — ${tt('completed', 'ทำแล้ว')} ${existing.actualDate}`}
+          value={formData[key]}
+        />
+      )
+    }
+    return (
+      <DatePickerField id={key} label={t(`round_${round}`)} value={formData[key]} onChange={d => setField(key, d)} />
+    )
+  }
+
   // ─── Step content ──────────────────────────────────────────────────────────
 
   const renderStepContent = () => {
@@ -1239,6 +1380,8 @@ function MachineEdit() {
             />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <ReadOnlyField label={t('machine_code')}  value={formData.machineCode} />
+              <TextField id="machineNumber" label={tt('machine_number', 'หมายเลขเครื่อง')}
+                value={formData.machineNumber} onChange={v => setField('machineNumber', v)} />
               <ReadOnlyField label={t('serial_number')} value={formData.serialNumber} />
               <ReadOnlyField label={t('brand')}         value={formData.brand} />
               <ReadOnlyField label={t('model')}         value={formData.model} />
@@ -1297,6 +1440,52 @@ function MachineEdit() {
               />
             </div>
 
+            {/* ── Warranty ── */}
+            <div className="rounded-lg border p-4 space-y-4">
+              <SingleSelectField
+                key={`warranty-${formData.hasWarranty || 'empty'}`}
+                id="hasWarranty"
+                label={tt('warranty', 'การรับประกัน')}
+                value={formData.hasWarranty ? [formData.hasWarranty] : []}
+                onChange={v => setField('hasWarranty', v[0] || '')}
+                options={yesNoOptions}
+              />
+              {formData.hasWarranty === 'YES' && (
+                <>
+                  <DatePickerField id="warrantyExpireDate" label={tt('warranty_expire_date', 'วันหมดประกัน')}
+                    value={formData.warrantyExpireDate} onChange={d => setField('warrantyExpireDate', d)} />
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium">{tt('warranty_note', 'รายละเอียดประกัน')}</label>
+                    <textarea
+                      value={formData.warrantyNote}
+                      onChange={e => setField('warrantyNote', e.target.value)}
+                      rows={2}
+                      className="w-full border border-border rounded-lg px-3 py-2.5 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                    />
+                  </div>
+                  <FileUploadField
+                    id="warranty-files"
+                    label={tt('attachments', 'ไฟล์แนบ')}
+                    maxFiles={10}
+                    value={[]}
+                    uploadedFiles={[]}
+                    onChange={handleWarrantyFilesChange}
+                    onDownloadFile={handleDownloadFile}
+                    onDeleteUploadedFile={handleDeleteWarranty}
+                    onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })}
+                  />
+                  {activeFiles(warrantyFiles).length > 0 && (
+                    <FilePreviewGrid files={warrantyFiles} onDelete={handleDeleteWarranty} />
+                  )}
+                </>
+              )}
+              {formData.hasWarranty === 'NO' && activeFiles(warrantyFiles).length > 0 && (
+                <p className="text-xs text-amber-600">
+                  {tt('warranty_files_will_be_removed', 'เมื่อบันทึก ไฟล์ประกันเดิมจะถูกลบ')}
+                </p>
+              )}
+            </div>
+
             {/* ── Images upload + preview ── */}
             <FileUploadField
               id="machine-images"
@@ -1352,13 +1541,13 @@ function MachineEdit() {
               options={maintenanceOptions}
             />
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <DatePickerField id="maintenance1" label={t('round_1')} value={formData.maintenance1} onChange={d => setField('maintenance1', d)} />
-              <DatePickerField id="maintenance2" label={t('round_2')} value={formData.maintenance2} onChange={d => setField('maintenance2', d)} />
+              {renderMaintRound(1)}
+              {renderMaintRound(2)}
             </div>
             {formData.maintenancePeriod === '3 MONTH' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <DatePickerField id="maintenance3" label={t('round_3')} value={formData.maintenance3} onChange={d => setField('maintenance3', d)} />
-                <DatePickerField id="maintenance4" label={t('round_4')} value={formData.maintenance4} onChange={d => setField('maintenance4', d)} />
+                {renderMaintRound(3)}
+                {renderMaintRound(4)}
               </div>
             )}
             <hr className="border-t pt-2" />
@@ -1373,27 +1562,38 @@ function MachineEdit() {
         return (
           <div className="px-2 pt-2 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <DatePickerField id="calibrationDueDate" label={t('calibration_due_date')} value={formData.calibrationDueDate} onChange={d => setField('calibrationDueDate', d)} />
-              <DatePickerField id="certificateDate"    label={t('certificate_date')}     value={formData.certificateDate}    onChange={d => setField('certificateDate', d)} />
+              <TextField id="certificatePeriod" label={tt('certificate_period', 'รอบสอบเทียบ')}
+                value={formData.certificatePeriod} onChange={v => setField('certificatePeriod', v)} />
+            </div>
+            <hr className="border-t" />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <DatePickerField id="calibrationDueDate"   label={t('calibration_due_date')}               value={formData.calibrationDueDate}   onChange={d => setField('calibrationDueDate', d)} />
+              <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => setField('calibrationStartDate', d)} />
+              <DatePickerField id="certificateDate"      label={t('certificate_date')}                   value={formData.certificateDate}      onChange={d => setField('certificateDate', d)} />
               <SingleSelectField
-                id="results"
-                label={t('results')}
-                value={[formData.results]}
-                onChange={v => setField('results', v[0] || '')}
+                key={`result-${formData.result || 'empty'}`}
+                id="result"
+                label={tt('result', 'ผลการสอบเทียบ')}
+                value={formData.result ? [formData.result] : []}
+                onChange={v => setField('result', v[0] || '')}
                 options={resultOptions}
               />
-              <TextField id="criteria"         label={t('criteria')}          value={formData.criteria}        onChange={v => setField('criteria', v)} />
-              <TextField id="measuringRange"   label={t('measuring_range')}   value={formData.measuringRange}  onChange={v => setField('measuringRange', v)} />
-              <TextField id="calibrationRange" label={t('calibration_range')} value={formData.calibrationRange} onChange={v => setField('calibrationRange', v)} />
-              <TextField id="accuracy"         label={t('accuracy')}          value={formData.accuracy}        onChange={v => setField('accuracy', v)} />
-              <SingleSelectField
-                id="calibrationStatus"
-                label={t('calibration_status')}
-                value={[formData.calibrationStatus]}
-                onChange={v => setField('calibrationStatus', v[0] || '')}
-                options={calibrationStatusOptions}
-              />
+              <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => setField('calibrationBy', v)} />
+              <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => setField('measurementRange', v)} />
+              <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => setField('minCapacity', v)} />
+              <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => setField('maxCapacity', v)} />
+              <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => setField('resolution', v)} />
+              <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => setField('maxRepeatability', v)} />
+              <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => setField('mpe', v)} />
+              <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => setField('internalMpe', v)} />
+              <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => setField('mpeRefer', v)} />
+              <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => setField('referStandard', v)} />
+              <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => setField('correctionFactor', v)} />
+              <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => setField('calibrationRemark', v)} />
             </div>
+            <p className="text-xs text-muted-foreground">
+              {tt('calibration_blank_keeps_value', 'ช่องที่เว้นว่างจะคงค่าเดิมในฐานข้อมูล')}
+            </p>
           </div>
         )
 

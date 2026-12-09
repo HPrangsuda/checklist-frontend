@@ -27,6 +27,21 @@ interface FileUploadResponse {
   uploadedBy?: string | null
 }
 
+/** แปลงค่าวันที่ (string / Date / [y,m,d]) เป็น 'YYYY-MM-DD' ตามเวลาเครื่อง */
+function toDateString(val: unknown): string {
+  if (!val) return ''
+  if (Array.isArray(val)) {
+    const [y, m, d] = val as number[]
+    return y && m && d ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : ''
+  }
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return ''
+    return `${val.getFullYear()}-${String(val.getMonth() + 1).padStart(2, '0')}-${String(val.getDate()).padStart(2, '0')}`
+  }
+  const s = String(val).trim()
+  return s.includes('T') ? s.split('T')[0] : s
+}
+
 function ReadOnlyField({ label, value }: { label: string; value?: string | null }) {
   return (
     <div className="space-y-1.5">
@@ -42,6 +57,8 @@ function RouteComponent({ data }: any) {
   const navigate  = useNavigate()
   const { refId } = useSearch({ from: '/checklist/register/add' })
   const { t }     = useTranslation('checklist')
+  // ใช้ข้อความสำรองถ้ายังไม่มี key แปลภาษา
+  const tt = (key: string, fallback: string) => { const v = t(key); return v && v !== key ? v : fallback }
 
   const [isSubmitting,     setIsSubmitting]     = useState(false)
   const [currentStep,      setCurrentStep]      = useState('general')
@@ -85,7 +102,6 @@ function RouteComponent({ data }: any) {
 
   const maintenanceOptions       = [{ name: '6 MONTH' }, { name: '3 MONTH' }]
   const resultOptions            = [{ name: 'PASS' }, { name: 'FAIL' }]
-  const calibrationStatusOptions = [{ name: 'ON TIME' }, { name: 'OVERDUE' }]
   const yesNoOptions = [
     { value: 'YES', label: t('yes') },
     { value: 'NO',  label: t('no')  },
@@ -113,15 +129,23 @@ function RouteComponent({ data }: any) {
     maintenance2:        data?.maintenance2        || '',
     maintenance3:        data?.maintenance3        || '',
     maintenance4:        data?.maintenance4        || '',
-    externalCalibration: data?.externalCalibration || '',
-    calibrationDueDate:  data?.calibrationDueDate  || '',
-    certificateDate:     data?.certificateDate     || '',
-    result:              data?.result              || '',
-    criteria:            data?.criteria            || '',
-    measuringRange:      data?.measuringRange      || '',
-    accuracy:            data?.accuracy            || '',
-    calibrationRange:    data?.calibrationRange    || '',
-    calibrationStatus:   data?.calibrationStatus   || '',
+    // ── calibration (ชื่อ field ตรงกับ CalibrationDTO / calibration_record) ──
+    calibrationDueDate:   data?.calibrationDueDate   || '',
+    calibrationStartDate: data?.calibrationStartDate || '',
+    certificateDate:      data?.certificateDate      || '',
+    calibrationBy:        '',
+    result:               data?.result               || '',
+    mpe:                  '',
+    internalMpe:          '',
+    maxRepeatability:     '',
+    resolution:           '',
+    minCapacity:          '',
+    maxCapacity:          '',
+    mpeRefer:             '',
+    referStandard:        '',
+    correctionFactor:     '',
+    measurementRange:     '',
+    calibrationRemark:    '',
     price:               data?.price               || '',
     quantity:            data?.quantity            || '',
     watt:                data?.watt                || '',
@@ -322,8 +346,7 @@ function RouteComponent({ data }: any) {
         managerName:     mgrName,
         hasWarranty:        d.hasWarranty        || '',
         warrantyNote:       d.warrantyNote       || '',
-        warrantyExpireDate: d.warrantyExpireDate
-          ? d.warrantyExpireDate.split('T')[0] : '',
+        warrantyExpireDate: toDateString(d.warrantyExpireDate),
       }))
       toast.success(t('register_data_loaded'))
     } catch {
@@ -375,15 +398,8 @@ function RouteComponent({ data }: any) {
     return isFormValid() ? 'complete' : 'incomplete'
   }
 
-  const formatDateToISO = (s: string) => {
-    if (!s) return null
-    try {
-      const date = new Date(s)
-      const offset = 7 * 60
-      const local = new Date(date.getTime() - (date.getTimezoneOffset() + offset) * -60000)
-      return local.toISOString()
-    } catch { return null }
-  }
+  // วันที่ทั้งหมดฝั่ง backend เป็น LocalDate → ส่ง 'YYYY-MM-DD' ตามเวลาเครื่อง (ไม่ใช้ toISOString ที่เป็น UTC)
+  const toLocalDate = (val: unknown): string | null => toDateString(val) || null
 
   const buildRegisterDTO = () => {
     const attachments = uploadedImages.map(f => ({
@@ -402,28 +418,35 @@ function RouteComponent({ data }: any) {
       uploadedBy: f.uploadedBy ?? null,
       category: 'WARRANTY',
     }))
+    // เก็บเป็น JSON ใน register_request.calibration แล้วหน้า machine/add ดึงไปใช้ → ใช้ชื่อเดียวกับ calibration_record
     const calibration = formData.calibrationDueDate ? [{
-      externalCalibrationDate: formatDateToISO(formData.externalCalibration),
-      dueDate:           formatDateToISO(formData.calibrationDueDate),
-      certificateDate:   formatDateToISO(formData.certificateDate),
-      results:           formData.result           || null,
-      criteria:          formData.criteria         || null,
-      measuringRange:    formData.measuringRange    || null,
-      accuracy:          formData.accuracy          || null,
-      calibrationRange:  formData.calibrationRange  || null,
-      calibrationStatus: formData.calibrationStatus || null,
+      dueDate:          toLocalDate(formData.calibrationDueDate),
+      startDate:        toLocalDate(formData.calibrationStartDate),
+      certificateDate:  toLocalDate(formData.certificateDate),
+      calibrationBy:    formData.calibrationBy     || null,
+      result:           formData.result            || null,
+      mpe:              formData.mpe               || null,
+      internalMpe:      formData.internalMpe       || null,
+      maxRepeatability: formData.maxRepeatability  || null,
+      resolution:       formData.resolution        || null,
+      minCapacity:      formData.minCapacity       || null,
+      maxCapacity:      formData.maxCapacity       || null,
+      mpeRefer:         formData.mpeRefer          || null,
+      referStandard:    formData.referStandard     || null,
+      correctionFactor: formData.correctionFactor  || null,
+      measurementRange: formData.measurementRange  || null,
+      remark:           formData.calibrationRemark || null,
     }] : null
     const rounds = formData.maintenancePeriod === '3 MONTH' ? 4
                  : formData.maintenancePeriod === '6 MONTH' ? 2 : 0
     const maintenance: any[] = []
     for (let i = 1; i <= rounds; i++) {
-      const dateValue = (formData as any)[`maintenance${i}`]
-      if (!dateValue) continue
-      const date = typeof dateValue === 'string' ? new Date(dateValue) : dateValue as Date
+      const due = toLocalDate((formData as any)[`maintenance${i}`])
+      if (!due) continue
       maintenance.push({
-        years: date.getFullYear().toString(), round: i,
-        dueDate: formatDateToISO(date.toISOString()), status: 'On Time',
-        planDate: null, resultDate: null, maintenanceBy: null, note: null, attachment: null,
+        years: due.slice(0, 4), round: i,
+        dueDate: due, status: 'On Time',
+        planDate: null, actualDate: null, maintenanceBy: null, note: null, attachment: null,
       })
     }
     return {
@@ -447,7 +470,7 @@ function RouteComponent({ data }: any) {
       calibration,
       hasWarranty:        formData.hasWarranty || null,
       warrantyNote:       formData.hasWarranty === 'YES' ? (formData.warrantyNote       || null) : null,
-      warrantyExpireDate: formData.hasWarranty === 'YES' ? formatDateToISO(formData.warrantyExpireDate) : null,
+      warrantyExpireDate: formData.hasWarranty === 'YES' ? toLocalDate(formData.warrantyExpireDate) : null,
       isNew:              formData.isNew === 'YES',
     }
   }
@@ -461,7 +484,9 @@ function RouteComponent({ data }: any) {
     }
     setIsSubmitting(true)
     try {
-      await api.post('/api/register/create', buildRegisterDTO())
+      // backend ตอบ 200 แม้ validate ไม่ผ่าน (success=false) → ต้องเช็กเอง
+      const res: any = await api.post('/api/register/create', buildRegisterDTO())
+      if (res?.success === false) throw new Error(res?.message || res?.code || 'Create failed')
       toast.success(t('register_created'))
       setTimeout(() => navigate({ to: '/checklist/register' }), 1000)
     } catch (error: any) {
@@ -777,19 +802,24 @@ function RouteComponent({ data }: any) {
       case 'calibration': return (
         <div className="px-2 pt-2 space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <DatePickerField id="externalCalibration" label={t('external_calibration')} value={formData.externalCalibration} onChange={d => handleInputChange('externalCalibration', d)} />
-            <DatePickerField id="calibrationDueDate"  label={t('calibration_due_date')} value={formData.calibrationDueDate}  onChange={d => handleInputChange('calibrationDueDate', d)} />
-            <DatePickerField id="certificateDate"     label={t('certificate_date')}      value={formData.certificateDate}     onChange={d => handleInputChange('certificateDate', d)} />
-            <SingleSelectField id="result" label={t('results')} value={[formData.result]}
+            <DatePickerField id="calibrationDueDate"   label={t('calibration_due_date')}               value={formData.calibrationDueDate}   onChange={d => handleInputChange('calibrationDueDate', d)} />
+            <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => handleInputChange('calibrationStartDate', d)} />
+            <DatePickerField id="certificateDate"      label={t('certificate_date')}                   value={formData.certificateDate}      onChange={d => handleInputChange('certificateDate', d)} />
+            <SingleSelectField id="result" label={tt('result', 'ผลการสอบเทียบ')} value={formData.result ? [formData.result] : []}
               onChange={v => handleInputChange('result', v[0] || '')}
               options={resultOptions.map(r => ({ value: r.name, label: r.name }))} />
-            <TextField id="criteria"         label={t('criteria')}          value={formData.criteria}         onChange={v => handleInputChange('criteria', v)} />
-            <TextField id="measuringRange"   label={t('measuring_range')}   value={formData.measuringRange}   onChange={v => handleInputChange('measuringRange', v)} />
-            <TextField id="calibrationRange" label={t('calibration_range')} value={formData.calibrationRange} onChange={v => handleInputChange('calibrationRange', v)} />
-            <TextField id="accuracy"         label={t('accuracy')}          value={formData.accuracy}         onChange={v => handleInputChange('accuracy', v)} />
-            <SingleSelectField id="calibrationStatus" label={t('calibration_status')} value={[formData.calibrationStatus]}
-              onChange={v => handleInputChange('calibrationStatus', v[0] || '')}
-              options={calibrationStatusOptions.map(cs => ({ value: cs.name, label: cs.name }))} />
+            <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => handleInputChange('calibrationBy', v)} />
+            <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => handleInputChange('measurementRange', v)} />
+            <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => handleInputChange('minCapacity', v)} />
+            <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => handleInputChange('maxCapacity', v)} />
+            <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => handleInputChange('resolution', v)} />
+            <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => handleInputChange('maxRepeatability', v)} />
+            <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => handleInputChange('mpe', v)} />
+            <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => handleInputChange('internalMpe', v)} />
+            <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => handleInputChange('mpeRefer', v)} />
+            <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => handleInputChange('referStandard', v)} />
+            <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => handleInputChange('correctionFactor', v)} />
+            <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => handleInputChange('calibrationRemark', v)} />
           </div>
         </div>
       )

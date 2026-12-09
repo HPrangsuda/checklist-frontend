@@ -4,8 +4,8 @@ import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { createFileRoute, useRouter } from '@tanstack/react-router'
 import {
-  ArrowLeft, CalendarCheck, ChevronLeft, ChevronRight, Download, Drill,
-  Edit3, FileText, ImageIcon, Info, QrCode, ShieldCheck, Wrench, X,
+  ArrowLeft, CalendarCheck, ChevronLeft, ChevronRight, ClipboardCheck, ClipboardList,
+  Download, Drill, Edit3, FileText, ImageIcon, Info, QrCode, ShieldCheck, Wrench, X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '@/core/interceptor/api.interceptor'
@@ -44,6 +44,23 @@ interface MaintenanceRow {
   status?:        string | null
   maintenanceBy?: string | null
   isCanceled?:    boolean | null
+}
+
+/** แถวจากตาราง machine_checklist / maintenance_checklist — ชื่อ field เผื่อหลายแบบ กันพัง */
+interface ChecklistItemRow {
+  id:              number
+  checkItem?:      string | null
+  checklistName?:  string | null
+  name?:           string | null
+  detail?:         string | null
+  description?:    string | null
+  checkMethod?:    string | null
+  criteria?:       string | null
+  standard?:       string | null
+  resetTime?:      string | null
+  checkStatus?:    boolean | null
+  sortOrder?:      number | null
+  isActive?:       boolean | null
 }
 
 interface AuditMember { firstName?: string; lastName?: string }
@@ -92,6 +109,8 @@ interface MachineDetail {
   updatedBy?:             AuditMember | null
   calibrationRecords?:    CalibrationRow[]
   maintenanceRecords?:    MaintenanceRow[]
+  machineChecklists?:     ChecklistItemRow[]
+  maintenanceChecklists?: ChecklistItemRow[]
 }
 
 interface FileItem { fileName: string; fileUrl: string; fileType: string }
@@ -118,6 +137,30 @@ const getEquipmentCategoryColor = (category?: string | null): string => {
     default:                     return 'bg-cyan-100 text-cyan-600 dark:text-cyan-100'
   }
 }
+
+const itemName = (r: ChecklistItemRow) =>
+  r.checkItem || r.checklistName || r.name || r.detail || '-'
+
+const itemDetail = (r: ChecklistItemRow) =>
+  [r.checkMethod, r.criteria || r.standard, r.description].filter(Boolean).join(' · ') || '-'
+
+/** แปลง cron reset_time (เช่น "0 0 0 * * 1") เป็นข้อความอ่านง่าย */
+const DAY_TH = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์']
+const resetLabel = (cron?: string | null): string => {
+  if (!cron) return '-'
+  const p = cron.trim().split(/\s+/)
+  if (p.length !== 6) return cron
+  const [, , , dom, month, dow] = p
+  if (dom === '*' && month === '*' && dow === '*') return 'รายวัน'
+  if (dom === '*' && month === '*' && /^[0-7]$/.test(dow)) return `รายสัปดาห์ (วัน${DAY_TH[Number(dow) % 7]})`
+  if (/^\d+$/.test(dom) && month === '*' && dow === '*') return `รายเดือน (วันที่ ${dom})`
+  return cron
+}
+
+const sortItems = (rows?: ChecklistItemRow[]) =>
+  [...(rows ?? [])]
+    .filter(r => r.isActive !== false)
+    .sort((a, b) => (a.sortOrder ?? a.id) - (b.sortOrder ?? b.id))
 
 const memberName = (m?: AuditMember | null) =>
   m ? [m.firstName, m.lastName].filter(Boolean).join(' ') || '-' : '-'
@@ -289,6 +332,61 @@ function FileList({ files }: { files: FileItem[] }) {
   return <div className="flex flex-wrap gap-3">{files.map((f, i) => <FileTile key={`${f.fileUrl}-${i}`} file={f} />)}</div>
 }
 
+/** ตารางรายการตรวจเช็ก — ใช้ร่วมกันทั้ง machine_checklist และ maintenance_checklist */
+function ChecklistItemsCard({ title, icon, rows, showReset, emptyText, labels }: {
+  title: string
+  icon: React.ReactNode
+  rows: ChecklistItemRow[]
+  showReset: boolean
+  emptyText: string
+  labels: { item: string; detail: string; reset: string; status: string; done: string; notDone: string }
+}) {
+  const hasDetail = rows.some(r => itemDetail(r) !== '-')
+  const hasStatus = rows.some(r => r.checkStatus != null)
+  return (
+    <Card>
+      <CardHeader className="border-b">
+        <CardTitle className="flex items-center gap-2 font-semibold">{icon}{title}
+          <span className="text-sm font-normal text-muted-foreground">({rows.length})</span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="p-0 overflow-x-auto">
+        {rows.length === 0 ? <p className="text-sm text-muted-foreground text-center py-8">{emptyText}</p> : (
+          <table className="w-full text-sm">
+            <thead className="bg-muted/50 text-xs text-muted-foreground">
+              <tr>
+                <th className="px-4 py-2.5 text-left w-12">#</th>
+                <th className="px-4 py-2.5 text-left">{labels.item}</th>
+                {hasDetail && <th className="px-4 py-2.5 text-left">{labels.detail}</th>}
+                {showReset && <th className="px-4 py-2.5 text-left">{labels.reset}</th>}
+                {hasStatus && <th className="px-4 py-2.5 text-left">{labels.status}</th>}
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {rows.map((r, i) => (
+                <tr key={r.id} className="hover:bg-muted/30">
+                  <td className="px-4 py-2.5 text-muted-foreground">{i + 1}</td>
+                  <td className="px-4 py-2.5">{itemName(r)}</td>
+                  {hasDetail && <td className="px-4 py-2.5 text-muted-foreground">{itemDetail(r)}</td>}
+                  {showReset && <td className="px-4 py-2.5">{resetLabel(r.resetTime)}</td>}
+                  {hasStatus && (
+                    <td className="px-4 py-2.5">
+                      {r.checkStatus == null ? '-'
+                        : r.checkStatus
+                          ? <Badge className="bg-emerald-100 text-emerald-700">{labels.done}</Badge>
+                          : <Badge className="bg-slate-100 text-slate-500">{labels.notDone}</Badge>}
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 function MachineView() {
@@ -356,6 +454,16 @@ function MachineView() {
   const calibrations  = machine.calibrationRecords ?? []
   const maintenances  = machine.maintenanceRecords ?? []
   const isCalibration = machine.isCalibration ?? machine.calibration
+  const machineItems  = sortItems(machine.machineChecklists)
+  const maintItems    = sortItems(machine.maintenanceChecklists)
+  const checklistLabels = {
+    item:    tt('check_item', 'รายการตรวจ'),
+    detail:  tt('check_detail', 'วิธีตรวจ / เกณฑ์'),
+    reset:   tt('reset_period', 'รอบรีเซ็ต'),
+    status:  tt('status', 'สถานะ'),
+    done:    tt('checked', 'ตรวจแล้ว'),
+    notDone: tt('not_checked', 'ยังไม่ตรวจ'),
+  }
 
   return (
     <div className="min-h-screen bg-background">
@@ -492,6 +600,24 @@ function MachineView() {
             <CardContent className="pt-4"><FileList files={wiFiles} /></CardContent>
           </Card>
         )}
+
+        {/* ── รายการที่ต้องตรวจเช็ก (machine_checklist / maintenance_checklist) ── */}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+          <ChecklistItemsCard
+            title={tt('machine_checklist', 'รายการตรวจเช็กเครื่องจักร')}
+            icon={<ClipboardCheck className="h-5 w-5 text-primary" />}
+            rows={machineItems}
+            showReset
+            emptyText={t('no_data_available')}
+            labels={checklistLabels} />
+          <ChecklistItemsCard
+            title={tt('maintenance_checklist', 'รายการตรวจเช็กการบำรุงรักษา')}
+            icon={<ClipboardList className="h-5 w-5 text-primary" />}
+            rows={maintItems}
+            showReset={maintItems.some(r => !!r.resetTime)}
+            emptyText={t('no_data_available')}
+            labels={checklistLabels} />
+        </div>
 
         {/* ── Maintenance records ── */}
         <Card>
