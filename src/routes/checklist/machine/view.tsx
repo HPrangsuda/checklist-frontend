@@ -142,19 +142,6 @@ const itemName = (r: ChecklistItemRow) =>
 const itemDetail = (r: ChecklistItemRow) =>
   [r.checkMethod, r.criteria || r.standard, r.description].filter(Boolean).join(' · ') || '-'
 
-/** แปลง cron reset_time (เช่น "0 0 0 * * 1") เป็นข้อความอ่านง่าย */
-const DAY_TH = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์']
-const resetLabel = (cron?: string | null): string => {
-  if (!cron) return '-'
-  const p = cron.trim().split(/\s+/)
-  if (p.length !== 6) return cron
-  const [, , , dom, month, dow] = p
-  if (dom === '*' && month === '*' && dow === '*') return 'รายวัน'
-  if (dom === '*' && month === '*' && /^[0-7]$/.test(dow)) return `รายสัปดาห์ (วัน${DAY_TH[Number(dow) % 7]})`
-  if (/^\d+$/.test(dom) && month === '*' && dow === '*') return `รายเดือน (วันที่ ${dom})`
-  return cron
-}
-
 const sortItems = (rows?: ChecklistItemRow[]) =>
   [...(rows ?? [])]
     .filter(r => r.isActive !== false)
@@ -331,16 +318,13 @@ function FileList({ files }: { files: FileItem[] }) {
 }
 
 /** ตารางรายการตรวจเช็ก — ใช้ร่วมกันทั้ง machine_checklist และ maintenance_checklist */
-function ChecklistItemsCard({ title, icon, rows, showReset, emptyText, labels }: {
+function ChecklistItemsCard({ title, icon, rows, emptyText, labels }: {
   title: string
   icon: React.ReactNode
   rows: ChecklistItemRow[]
-  showReset: boolean
   emptyText: string
-  labels: { item: string; detail: string; reset: string; status: string; done: string; notDone: string }
+  labels: { item: string; detail: string }
 }) {
-  const hasDetail = rows.some(r => itemDetail(r) !== '-')
-  const hasStatus = rows.some(r => r.checkStatus != null)
   return (
     <Card>
       <CardHeader className="border-b">
@@ -354,10 +338,8 @@ function ChecklistItemsCard({ title, icon, rows, showReset, emptyText, labels }:
             <thead className="bg-muted/50 text-xs text-muted-foreground">
               <tr>
                 <th className="px-4 py-2.5 text-left w-12">#</th>
-                <th className="px-4 py-2.5 text-left">{labels.item}</th>
-                {hasDetail && <th className="px-4 py-2.5 text-left">{labels.detail}</th>}
-                {showReset && <th className="px-4 py-2.5 text-left">{labels.reset}</th>}
-                {hasStatus && <th className="px-4 py-2.5 text-left">{labels.status}</th>}
+                <th className="px-4 py-2.5 text-left w-[40%]">{labels.item}</th>
+                <th className="px-4 py-2.5 text-left">{labels.detail}</th>
               </tr>
             </thead>
             <tbody className="divide-y">
@@ -365,16 +347,7 @@ function ChecklistItemsCard({ title, icon, rows, showReset, emptyText, labels }:
                 <tr key={r.id} className="hover:bg-muted/30">
                   <td className="px-4 py-2.5 text-muted-foreground">{i + 1}</td>
                   <td className="px-4 py-2.5">{itemName(r)}</td>
-                  {hasDetail && <td className="px-4 py-2.5 text-muted-foreground">{itemDetail(r)}</td>}
-                  {showReset && <td className="px-4 py-2.5">{resetLabel(r.resetTime)}</td>}
-                  {hasStatus && (
-                    <td className="px-4 py-2.5">
-                      {r.checkStatus == null ? '-'
-                        : r.checkStatus
-                          ? <Badge className="bg-emerald-100 text-emerald-700">{labels.done}</Badge>
-                          : <Badge className="bg-slate-100 text-slate-500">{labels.notDone}</Badge>}
-                    </td>
-                  )}
+                  <td className="px-4 py-2.5 text-muted-foreground">{itemDetail(r)}</td>
                 </tr>
               ))}
             </tbody>
@@ -489,12 +462,8 @@ function MachineView() {
   const machineItems  = sortItems(machineItemsRaw)
   const maintItems    = sortItems(maintItemsRaw)
   const checklistLabels = {
-    item:    tt('check_item', 'รายการตรวจ'),
-    detail:  tt('check_detail', 'วิธีตรวจ / เกณฑ์'),
-    reset:   tt('reset_period', 'รอบรีเซ็ต'),
-    status:  tt('status', 'สถานะ'),
-    done:    tt('checked', 'ตรวจแล้ว'),
-    notDone: tt('not_checked', 'ยังไม่ตรวจ'),
+    item:   tt('check_item', 'รายการตรวจ'),
+    detail: tt('check_method', 'วิธีตรวจ'),
   }
 
   return (
@@ -639,14 +608,12 @@ function MachineView() {
             title={tt('machine_checklist', 'รายการตรวจเช็กเครื่องจักร')}
             icon={<ClipboardCheck className="h-5 w-5 text-primary" />}
             rows={machineItems}
-            showReset
             emptyText={t('no_data_available')}
             labels={checklistLabels} />
           <ChecklistItemsCard
             title={tt('maintenance_checklist', 'รายการตรวจเช็กการบำรุงรักษา')}
             icon={<ClipboardList className="h-5 w-5 text-primary" />}
             rows={maintItems}
-            showReset={maintItems.some(r => !!r.resetTime)}
             emptyText={t('no_data_available')}
             labels={checklistLabels} />
         </div>
