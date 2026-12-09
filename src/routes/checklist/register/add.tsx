@@ -11,6 +11,9 @@ import type { ListResponse, MemberListDTO } from '@/core/types/common'
 import { createFileRoute, useNavigate, useSearch } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import {
+  CalibrationFields, calibrationToDTO, emptyCalibration, validateCalibration, type CalibrationInput,
+} from '@/module/checklist/calibration/CalibrationFields'
 
 export const Route = createFileRoute('/checklist/register/add')({
   component: RouteComponent,
@@ -57,8 +60,6 @@ function RouteComponent({ data }: any) {
   const navigate  = useNavigate()
   const { refId } = useSearch({ from: '/checklist/register/add' })
   const { t }     = useTranslation('checklist')
-  // ใช้ข้อความสำรองถ้ายังไม่มี key แปลภาษา
-  const tt = (key: string, fallback: string) => { const v = t(key); return v && v !== key ? v : fallback }
 
   const [isSubmitting,     setIsSubmitting]     = useState(false)
   const [currentStep,      setCurrentStep]      = useState('general')
@@ -101,7 +102,6 @@ function RouteComponent({ data }: any) {
   ]
 
   const maintenanceOptions       = [{ name: '6 MONTH' }, { name: '3 MONTH' }]
-  const resultOptions            = [{ name: 'PASS' }, { name: 'FAIL' }]
   const yesNoOptions = [
     { value: 'YES', label: t('yes') },
     { value: 'NO',  label: t('no')  },
@@ -129,23 +129,6 @@ function RouteComponent({ data }: any) {
     maintenance2:        data?.maintenance2        || '',
     maintenance3:        data?.maintenance3        || '',
     maintenance4:        data?.maintenance4        || '',
-    // ── calibration (ชื่อ field ตรงกับ CalibrationDTO / calibration_record) ──
-    calibrationDueDate:   data?.calibrationDueDate   || '',
-    calibrationStartDate: data?.calibrationStartDate || '',
-    certificateDate:      data?.certificateDate      || '',
-    calibrationBy:        '',
-    result:               data?.result               || '',
-    mpe:                  '',
-    internalMpe:          '',
-    maxRepeatability:     '',
-    resolution:           '',
-    minCapacity:          '',
-    maxCapacity:          '',
-    mpeRefer:             '',
-    referStandard:        '',
-    correctionFactor:     '',
-    measurementRange:     '',
-    calibrationRemark:    '',
     price:               data?.price               || '',
     quantity:            data?.quantity            || '',
     watt:                data?.watt                || '',
@@ -157,6 +140,15 @@ function RouteComponent({ data }: any) {
     // เริ่มต้นเป็นค่าว่างเสมอ — ผู้ใช้ต้องเลือกเอง
     isNew:               '',
   })
+
+  // ── calibration — ช่องกรอกชุดเดียวกับหน้า calibration/edit (CalibrationFields) ──
+  const [calibration,  setCalibration]  = useState<CalibrationInput>(emptyCalibration)
+  const [calErrors,    setCalErrors]    = useState<Record<string, string>>({})
+  const [calUploading, setCalUploading] = useState(false)
+  const patchCalibration = (patch: Partial<CalibrationInput>) => {
+    setCalibration(prev => ({ ...prev, ...patch }))
+    setCalErrors({})
+  }
 
   useEffect(() => { if (refId) fetchRegisterData(refId) }, [refId])
   useEffect(() => {
@@ -389,6 +381,10 @@ function RouteComponent({ data }: any) {
   }
 
   const getStepStatus = (stepId: string): 'complete' | 'error' | 'incomplete' | 'empty' => {
+    if (stepId === 'calibration') {
+      if (Object.keys(calErrors).length) return 'error'
+      return calibration.dueDate ? 'complete' : 'empty'
+    }
     if (stepId !== 'general') return 'empty'
     const hasErrors = Object.keys(errors).some(k =>
       ['name', 'department', 'responsible', 'quantity', 'serialNumber',
@@ -419,24 +415,8 @@ function RouteComponent({ data }: any) {
       category: 'WARRANTY',
     }))
     // เก็บเป็น JSON ใน register_request.calibration แล้วหน้า machine/add ดึงไปใช้ → ใช้ชื่อเดียวกับ calibration_record
-    const calibration = formData.calibrationDueDate ? [{
-      dueDate:          toLocalDate(formData.calibrationDueDate),
-      startDate:        toLocalDate(formData.calibrationStartDate),
-      certificateDate:  toLocalDate(formData.certificateDate),
-      calibrationBy:    formData.calibrationBy     || null,
-      result:           formData.result            || null,
-      mpe:              formData.mpe               || null,
-      internalMpe:      formData.internalMpe       || null,
-      maxRepeatability: formData.maxRepeatability  || null,
-      resolution:       formData.resolution        || null,
-      minCapacity:      formData.minCapacity       || null,
-      maxCapacity:      formData.maxCapacity       || null,
-      mpeRefer:         formData.mpeRefer          || null,
-      referStandard:    formData.referStandard     || null,
-      correctionFactor: formData.correctionFactor  || null,
-      measurementRange: formData.measurementRange  || null,
-      remark:           formData.calibrationRemark || null,
-    }] : null
+    // referStandard / attachment เป็น JSON string ของไฟล์ (เหมือน CalibrationDTO)
+    const calibrationJson = calibration.dueDate ? [calibrationToDTO(calibration)] : null
     const rounds = formData.maintenancePeriod === '3 MONTH' ? 4
                  : formData.maintenancePeriod === '6 MONTH' ? 2 : 0
     const maintenance: any[] = []
@@ -467,7 +447,7 @@ function RouteComponent({ data }: any) {
       workInstructions: workInstructions.length ? workInstructions : null,
       warrantyFiles:    formData.hasWarranty === 'YES' && warrantyFiles.length ? warrantyFiles : null,
       maintenance:      maintenance.length     ? maintenance     : null,
-      calibration,
+      calibration: calibrationJson,
       hasWarranty:        formData.hasWarranty || null,
       warrantyNote:       formData.hasWarranty === 'YES' ? (formData.warrantyNote       || null) : null,
       warrantyExpireDate: formData.hasWarranty === 'YES' ? toLocalDate(formData.warrantyExpireDate) : null,
@@ -482,6 +462,15 @@ function RouteComponent({ data }: any) {
       toast.error(t('fill_required_fields'))
       return
     }
+    // register ไม่มีประเภทเครื่อง → ไม่บังคับ แต่ถ้ากรอกต้องถูกต้อง
+    const calErr = validateCalibration(calibration, false)
+    setCalErrors(calErr)
+    if (Object.keys(calErr).length) {
+      setCurrentStep('calibration')
+      toast.error(t('fill_required_fields'))
+      return
+    }
+    if (calUploading) { setCurrentStep('calibration'); toast.warning(t('uploading')); return }
     setIsSubmitting(true)
     try {
       // backend ตอบ 200 แม้ validate ไม่ผ่าน (success=false) → ต้องเช็กเอง
@@ -801,26 +790,13 @@ function RouteComponent({ data }: any) {
 
       case 'calibration': return (
         <div className="px-2 pt-2 space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <DatePickerField id="calibrationDueDate"   label={t('calibration_due_date')}               value={formData.calibrationDueDate}   onChange={d => handleInputChange('calibrationDueDate', d)} />
-            <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => handleInputChange('calibrationStartDate', d)} />
-            <DatePickerField id="certificateDate"      label={t('certificate_date')}                   value={formData.certificateDate}      onChange={d => handleInputChange('certificateDate', d)} />
-            <SingleSelectField id="result" label={tt('result', 'ผลการสอบเทียบ')} value={formData.result ? [formData.result] : []}
-              onChange={v => handleInputChange('result', v[0] || '')}
-              options={resultOptions.map(r => ({ value: r.name, label: r.name }))} />
-            <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => handleInputChange('calibrationBy', v)} />
-            <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => handleInputChange('measurementRange', v)} />
-            <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => handleInputChange('minCapacity', v)} />
-            <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => handleInputChange('maxCapacity', v)} />
-            <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => handleInputChange('resolution', v)} />
-            <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => handleInputChange('maxRepeatability', v)} />
-            <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => handleInputChange('mpe', v)} />
-            <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => handleInputChange('internalMpe', v)} />
-            <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => handleInputChange('mpeRefer', v)} />
-            <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => handleInputChange('referStandard', v)} />
-            <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => handleInputChange('correctionFactor', v)} />
-            <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => handleInputChange('calibrationRemark', v)} />
-          </div>
+          <CalibrationFields
+            value={calibration}
+            onChange={patchCalibration}
+            errors={calErrors}
+            t={t}
+            onUploadingChange={setCalUploading}
+          />
         </div>
       )
 

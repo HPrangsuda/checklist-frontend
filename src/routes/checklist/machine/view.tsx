@@ -109,8 +109,6 @@ interface MachineDetail {
   updatedBy?:             AuditMember | null
   calibrationRecords?:    CalibrationRow[]
   maintenanceRecords?:    MaintenanceRow[]
-  machineChecklists?:     ChecklistItemRow[]
-  maintenanceChecklists?: ChecklistItemRow[]
 }
 
 interface FileItem { fileName: string; fileUrl: string; fileType: string }
@@ -427,6 +425,40 @@ function MachineView() {
     return () => { cancelled = true }
   }, [id])
 
+  // รายการตรวจเช็ก — ใช้ endpoint เดียวกับหน้า edit (ส่ง question ที่ join แล้วมาด้วย)
+  // ตาราง machine_checklist / maintenance_checklist เก็บแค่ question_id → ชื่อรายการอยู่ใน item.question
+  const [machineItemsRaw, setMachineItemsRaw] = useState<ChecklistItemRow[]>([])
+  const [maintItemsRaw,   setMaintItemsRaw]   = useState<ChecklistItemRow[]>([])
+
+  useEffect(() => {
+    const code = machine?.machineCode
+    if (!code) return
+    let cancelled = false
+    const toRows = (list: any[]): ChecklistItemRow[] => list.map((item: any) => ({
+      id:          item.id,
+      checkItem:   item.question?.detail      ?? item.detail ?? null,
+      description: item.question?.description ?? item.description ?? null,
+      resetTime:   item.resetTime   ?? null,
+      checkStatus: item.checkStatus ?? null,
+    }))
+    ;(async () => {
+      const [mc, mt] = await Promise.allSettled([
+        api.getInstance().get<any>('/api/machine-checklist/by-machine',     { params: { machineCode: code } }),
+        api.getInstance().get<any>('/api/maintenance-checklist/by-machine', { params: { machineCode: code } }),
+      ])
+      if (cancelled) return
+      // response สองตัวรูปแบบไม่เหมือนกัน: { data: [...] } กับ [...] — รองรับทั้งคู่
+      const pick = (r: PromiseSettledResult<any>): any[] => {
+        if (r.status !== 'fulfilled') return []
+        const body = r.value?.data
+        return Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : []
+      }
+      setMachineItemsRaw(toRows(pick(mc)))
+      setMaintItemsRaw(toRows(pick(mt)))
+    })()
+    return () => { cancelled = true }
+  }, [machine?.machineCode])
+
   const goBack = () => router.navigate({ to: '/checklist/machine' })
 
   if (loading) return (
@@ -454,8 +486,8 @@ function MachineView() {
   const calibrations  = machine.calibrationRecords ?? []
   const maintenances  = machine.maintenanceRecords ?? []
   const isCalibration = machine.isCalibration ?? machine.calibration
-  const machineItems  = sortItems(machine.machineChecklists)
-  const maintItems    = sortItems(machine.maintenanceChecklists)
+  const machineItems  = sortItems(machineItemsRaw)
+  const maintItems    = sortItems(maintItemsRaw)
   const checklistLabels = {
     item:    tt('check_item', 'รายการตรวจ'),
     detail:  tt('check_detail', 'วิธีตรวจ / เกณฑ์'),

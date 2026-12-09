@@ -9,16 +9,14 @@ import { useTranslation } from '@/core/contexts/language-context'
 import { api } from '@/core/interceptor/api.interceptor'
 import type { ListResponse, MemberListDTO } from '@/core/types/common'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
-import { ChevronLeft, ChevronRight, Download, FileText, InfoIcon, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-
-export const Route = createFileRoute('/checklist/machine/add')({
-  component: RouteComponent,
-  validateSearch: (search: Record<string, unknown>) => ({
-    refId: search.refId ? Number(search.refId) : undefined,
-  }),
-})
+import { Check, ChevronLeft, ChevronRight, Download, FileText, Plus, Search, X } from 'lucide-react'
+import { useAuth } from '@/core/contexts/auth-context'
+import {
+  CalibrationFields, calibrationFromApi, calibrationToDTO,
+  emptyCalibration, validateCalibration, type CalibrationInput,
+} from '@/module/checklist/calibration/CalibrationFields'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -32,87 +30,122 @@ interface FileUploadResponse {
 
 interface FileEntry extends FileUploadResponse {
   _markedForDelete?: boolean
-  _fromRegister?:    boolean
 }
 
-interface ApiResponse<T = unknown> {
-  code?: string; success?: boolean; message?: string; data?: T
+interface ChecklistQuestion {
+  id:          number
+  questionId:  number
+  detail:      string
+  description: string
+  resetTime:   string
+  isChoice:    boolean
+  checkStatus: boolean
 }
-interface CreateMachineResult { id: number; machineCode: string }
 
-interface MachineTypeOption {
-  label:              string
-  value:              string
-  id:                 string
-  groupId:            string
-  isMaintenance:      boolean
-  isCalibration:      boolean
-  equipmentCategory:  string | null
+interface QuestionOption {
+  id:          number
+  detail:      string
+  description: string
+  isChoice:    boolean
 }
+
+/** maintenance_record ที่มีอยู่ของแต่ละรอบ — ใช้กันสร้างซ้ำ / กันข้อมูลรอบเดิมหาย */
+interface MaintRoundInfo {
+  id:            number
+  round:         number
+  years?:        string | null
+  dueDate?:      string
+  planDate?:     string | null
+  actualDate?:   string | null
+  status?:       string | null
+  maintenanceBy?: string | null
+  note?:         string | null
+  attachment?:   string | null
+}
+
+type MachineEditSearch = { id: number; step?: string }
+
+const ACTIVE_STATUSES = ['OPERATIONAL', 'UNDER MAINTENANCE'] as const
+const isNonActiveStatus = (status: string): boolean =>
+  !!status && !(ACTIVE_STATUSES as readonly string[]).includes(status)
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const IMAGE_EXTS    = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
-const API_BASE      = import.meta.env.VITE_API_URL ?? ''
-const SUCCESS_CODES = new Set(['MS001', 'MS003', 'MS017', 'MS031', 'MS040'])
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
+const API_BASE   = import.meta.env.VITE_API_URL ?? ''
 
-const GENERAL_FIELDS = ['name', 'machineStatus', 'department', 'machineType', 'machineGroup', 'machineCode', 'resetPeriod', 'responsible', 'hasWarranty', 'warrantyNote', 'isNew']
-const MAINT_FIELDS   = ['maintenancePeriod', 'maintenance1', 'maintenance2', 'maintenance3', 'maintenance4']
-const CAL_FIELDS     = ['calibrationDueDate']
+// ─── Date helpers ──────────────────────────────────────────────────────────────
 
-const maintenanceRounds = (p: string) => p === '3 MONTH' ? 4 : p === '6 MONTH' ? 2 : 0
-
-// ─── Date helpers ─────────────────────────────────────────────────────────────
-// ไม่ใช้ toISOString(): เป็น UTC → Date เที่ยงคืนเวลาไทยจะกลายเป็นวันก่อนหน้า
-
-/** แปลงค่าวันที่ (string / Date / [y,m,d]) เป็น 'YYYY-MM-DD' ตามเวลาเครื่อง */
 function toDateString(val: unknown): string {
   if (!val) return ''
   if (Array.isArray(val)) {
     const [y, m, d] = val as number[]
-    return y && m && d ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : ''
+    if (!y || !m || !d) return ''
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
   }
   if (val instanceof Date) {
-    if (isNaN(val.getTime())) return ''
-    return `${val.getFullYear()}-${String(val.getMonth() + 1).padStart(2, '0')}-${String(val.getDate()).padStart(2, '0')}`
+    const y = val.getFullYear()
+    const m = String(val.getMonth() + 1).padStart(2, '0')
+    const d = String(val.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
   }
-  const s = String(val).trim()
-  return s.includes('T') ? s.split('T')[0] : s
+  const str = String(val)
+  if (!str) return ''
+  if (str.includes('T')) return str.split('T')[0]
+  return str
 }
-/** สำหรับ field ที่ backend เป็น LocalDate */
-const toLocalDate     = (val: unknown): string | null => toDateString(val) || null
-/** สำหรับ field ที่ backend เป็น LocalDateTime (MachineDTO.warrantyExpireDate) */
-const toLocalDateTime = (val: unknown): string | null => { const d = toDateString(val); return d ? `${d}T00:00:00` : null }
+
+function toISOPreservingDate(val: unknown): string | null {
+  return toDateString(val) || null
+}
+
+/** วันที่วันนี้ตามเวลาเครื่อง (ไม่ใช้ toISOString เพราะเป็น UTC → ก่อน 7 โมงจะได้วันของเมื่อวาน) */
+const todayLocal = () => toDateString(new Date())
+
+/** MachineDTO.warrantyExpireDate เป็น LocalDateTime → ต้องส่งมีเวลา */
+const toLocalDateTime = (val: unknown): string | null => {
+  const d = toDateString(val)
+  return d ? `${d}T00:00:00` : null
+}
+
+// ─── Route ────────────────────────────────────────────────────────────────────
+
+export const Route = createFileRoute('/checklist/machine/edit')({
+  component: MachineEdit,
+  validateSearch: (search: Record<string, unknown>): MachineEditSearch => ({
+  id:   Number(search.id) || 0,
+  step: typeof search.step === 'string' ? search.step : undefined,
+}),
+  loaderDeps: ({ search: { id } }) => ({ id }),
+  loader: async ({ deps: { id } }) => {
+    try {
+      const response = await api.get(`/api/machine/${id}`)
+      return { machineData: response.data }
+    } catch (error) {
+      console.error('Error loading machine:', error)
+      throw error
+    }
+  },
+})
+
+const formSteps: FormStep[] = [
+  { id: 'general',     title: 'General',     description: 'Basic information',       required: true  },
+  { id: 'checklist',   title: 'Checklist',   description: 'Checklist questions',     required: false },
+  { id: 'maintenance', title: 'Maintenance', description: 'Maintenance information', required: false },
+  { id: 'calibration', title: 'Calibration', description: 'Calibration information', required: false },
+]
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function ReadOnlyField({ label, value }: { label: string; value?: string | null }) {
-  return (
-    <div className="space-y-1.5">
-      <label className="text-sm font-medium">{label}</label>
-      <div className="w-full border border-border rounded-lg px-3 py-2.5 bg-muted/40 text-sm text-muted-foreground min-h-[40px]">
-        {value || '-'}
-      </div>
-    </div>
-  )
-}
-
-function RequiredBanner({ text }: { text: string }) {
-  return (
-    <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3 text-sm text-amber-800 dark:text-amber-200">
-      <InfoIcon className="inline w-4 h-4 mr-2" />{text}
-    </div>
-  )
-}
-
-function isApiSuccess(r: ApiResponse | null | undefined): boolean {
-  if (!r) return false
-  if (typeof r.success === 'boolean') return r.success
-  if (r.code) return SUCCESS_CODES.has(r.code)
-  return false
-}
-function getApiErrorMessage(r: ApiResponse | null | undefined): string {
-  return r?.message || r?.code || 'Unknown error'
+function parseFiles(raw?: string | null | any[]): FileEntry[] {
+  if (!raw) return []
+  if (Array.isArray(raw))
+    return raw.filter((f): f is FileEntry => !!f && typeof f.fileName === 'string')
+  if (typeof raw === 'string') {
+    try { return parseFiles(JSON.parse(raw)) } catch { return [] }
+  }
+  if (typeof raw === 'object' && (raw as any).fileName) return [raw as FileEntry]
+  return []
 }
 
 function toDisplayUrl(f: FileEntry): string {
@@ -151,24 +184,34 @@ function AuthImage({ src, alt, className }: { src: string; alt: string; classNam
 // ─── ImageGalleryDialog ───────────────────────────────────────────────────────
 
 function ImageGalleryDialog({
-  files, initialIndex, open, onClose,
+  files,
+  initialIndex,
+  open,
+  onClose,
 }: {
-  files: FileEntry[]; initialIndex: number; open: boolean; onClose: () => void
+  files: FileEntry[]
+  initialIndex: number
+  open: boolean
+  onClose: () => void
 }) {
   const [currentIndex, setCurrentIndex] = useState(initialIndex)
-  const [blobUrls, setBlobUrls]         = useState<Record<number, string>>({})
-  const [loading, setLoading]           = useState(false)
+  const [blobUrls, setBlobUrls] = useState<Record<number, string>>({})
+  const [loading, setLoading] = useState(false)
   const blobUrlsRef = useRef<Record<number, string>>({})
-  const imageFiles  = files.filter(f => isImageFile(f.fileName))
 
-  useEffect(() => { if (open) setCurrentIndex(initialIndex) }, [open, initialIndex])
+  const imageFiles = files.filter(f => isImageFile(f.fileName))
+
+  useEffect(() => {
+    if (open) setCurrentIndex(initialIndex)
+  }, [open, initialIndex])
 
   useEffect(() => {
     if (!open || imageFiles.length === 0) return
     const idx = currentIndex
     if (blobUrlsRef.current[idx]) return
     setLoading(true)
-    api.getInstance().get(toFileUrl(imageFiles[idx]?.fileUrl ?? ''), { responseType: 'blob' })
+    const src = toFileUrl(imageFiles[idx]?.fileUrl ?? '')
+    api.getInstance().get(src, { responseType: 'blob' })
       .then((res: any) => {
         const url = URL.createObjectURL(res.data)
         blobUrlsRef.current[idx] = url
@@ -182,12 +225,14 @@ function ImageGalleryDialog({
     if (!open) return
     const preload = (idx: number) => {
       if (idx < 0 || idx >= imageFiles.length || blobUrlsRef.current[idx]) return
-      api.getInstance().get(toFileUrl(imageFiles[idx]?.fileUrl ?? ''), { responseType: 'blob' })
+      const src = toFileUrl(imageFiles[idx]?.fileUrl ?? '')
+      api.getInstance().get(src, { responseType: 'blob' })
         .then((res: any) => {
           const url = URL.createObjectURL(res.data)
           blobUrlsRef.current[idx] = url
           setBlobUrls(prev => ({ ...prev, [idx]: url }))
-        }).catch(() => {})
+        })
+        .catch(() => {})
     }
     preload(currentIndex - 1)
     preload(currentIndex + 1)
@@ -200,7 +245,7 @@ function ImageGalleryDialog({
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape')     onClose()
+      if (e.key === 'Escape') onClose()
       if (e.key === 'ArrowLeft')  setCurrentIndex(i => Math.max(0, i - 1))
       if (e.key === 'ArrowRight') setCurrentIndex(i => Math.min(imageFiles.length - 1, i + 1))
     }
@@ -215,15 +260,19 @@ function ImageGalleryDialog({
   const currentBlobUrl = blobUrls[currentIndex]
   const hasPrev        = currentIndex > 0
   const hasNext        = currentIndex < imageFiles.length - 1
+
   const goPrev = (e: React.MouseEvent) => { e.stopPropagation(); setCurrentIndex(i => Math.max(0, i - 1)) }
   const goNext = (e: React.MouseEvent) => { e.stopPropagation(); setCurrentIndex(i => Math.min(imageFiles.length - 1, i + 1)) }
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-black/90 backdrop-blur-sm" onClick={onClose}>
+      {/* Top bar */}
       <div className="flex items-center justify-between px-4 py-3 bg-black/60 shrink-0" onClick={e => e.stopPropagation()}>
         <div className="flex items-center gap-3 min-w-0">
           <p className="text-white text-sm truncate max-w-[50vw]">{currentFile?.fileName}</p>
-          {imageFiles.length > 1 && <span className="text-white/50 text-sm shrink-0">{currentIndex + 1} / {imageFiles.length}</span>}
+          {imageFiles.length > 1 && (
+            <span className="text-white/50 text-sm shrink-0">{currentIndex + 1} / {imageFiles.length}</span>
+          )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {currentBlobUrl && (
@@ -233,14 +282,19 @@ function ImageGalleryDialog({
               <Download className="h-4 w-4" /> ดาวน์โหลด
             </a>
           )}
-          <button onClick={onClose} className="flex items-center gap-1.5 text-white text-sm px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/20 transition-colors">
+          <button onClick={onClose}
+            className="flex items-center gap-1.5 text-white text-sm px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/20 transition-colors">
             <X className="h-4 w-4" /> ปิด
           </button>
         </div>
       </div>
+
+      {/* Main image */}
       <div className="flex flex-1 items-center justify-center relative overflow-hidden">
         {hasPrev && (
-          <button onClick={goPrev} className="absolute left-3 z-10 flex items-center justify-center w-11 h-11 rounded-full bg-black/50 hover:bg-black/70 text-white transition-all hover:scale-110 active:scale-95 shadow-lg" aria-label="ก่อนหน้า">
+          <button onClick={goPrev}
+            className="absolute left-3 z-10 flex items-center justify-center w-11 h-11 rounded-full bg-black/50 hover:bg-black/70 text-white transition-all hover:scale-110 active:scale-95 shadow-lg"
+            aria-label="ก่อนหน้า">
             <ChevronLeft className="h-6 w-6" />
           </button>
         )}
@@ -252,15 +306,20 @@ function ImageGalleryDialog({
             </div>
           ) : (
             <img key={currentIndex} src={currentBlobUrl} alt={currentFile?.fileName}
-              className="max-h-[80vh] max-w-full object-contain rounded-lg shadow-2xl select-none" draggable={false} />
+              className="max-h-[80vh] max-w-full object-contain rounded-lg shadow-2xl select-none"
+              draggable={false} />
           )}
         </div>
         {hasNext && (
-          <button onClick={goNext} className="absolute right-3 z-10 flex items-center justify-center w-11 h-11 rounded-full bg-black/50 hover:bg-black/70 text-white transition-all hover:scale-110 active:scale-95 shadow-lg" aria-label="ถัดไป">
+          <button onClick={goNext}
+            className="absolute right-3 z-10 flex items-center justify-center w-11 h-11 rounded-full bg-black/50 hover:bg-black/70 text-white transition-all hover:scale-110 active:scale-95 shadow-lg"
+            aria-label="ถัดไป">
             <ChevronRight className="h-6 w-6" />
           </button>
         )}
       </div>
+
+      {/* Thumbnail strip */}
       {imageFiles.length > 1 && (
         <div className="flex justify-center gap-2 px-4 py-3 bg-black/60 shrink-0 overflow-x-auto" onClick={e => e.stopPropagation()}>
           {imageFiles.map((f, i) => (
@@ -268,7 +327,9 @@ function ImageGalleryDialog({
               className={`shrink-0 w-14 h-14 rounded-md overflow-hidden border-2 transition-all ${
                 i === currentIndex ? 'border-white scale-105' : 'border-white/20 opacity-50 hover:opacity-90 hover:border-white/50'
               }`}>
-              {blobUrls[i] ? <img src={blobUrls[i]} alt={f.fileName} className="w-full h-full object-cover" /> : <div className="w-full h-full bg-white/10 animate-pulse" />}
+              {blobUrls[i]
+                ? <img src={blobUrls[i]} alt={f.fileName} className="w-full h-full object-cover" />
+                : <div className="w-full h-full bg-white/10 animate-pulse" />}
             </button>
           ))}
         </div>
@@ -279,15 +340,26 @@ function ImageGalleryDialog({
 
 // ─── FilePreviewItem ──────────────────────────────────────────────────────────
 
-function FilePreviewItem({ file, onOpenGallery, galleryIndex, onDelete }: {
-  file: FileEntry; onOpenGallery?: (index: number) => void; galleryIndex?: number; onDelete: (fileName: string) => void
+function FilePreviewItem({
+  file,
+  onOpenGallery,
+  galleryIndex,
+  onDelete,
+}: {
+  file: FileEntry
+  onOpenGallery?: (index: number) => void
+  galleryIndex?: number
+  onDelete: (fileName: string) => void
 }) {
   const isImage = isImageFile(file.fileName)
   const src     = toFileUrl(file.fileUrl)
   const [loading, setLoading] = useState(false)
 
   const handleClick = async () => {
-    if (isImage && onOpenGallery && galleryIndex !== undefined) { onOpenGallery(galleryIndex); return }
+    if (isImage && onOpenGallery && galleryIndex !== undefined) {
+      onOpenGallery(galleryIndex)
+      return
+    }
     setLoading(true)
     try {
       const res = await api.getInstance().get(src, { responseType: 'blob' })
@@ -306,17 +378,23 @@ function FilePreviewItem({ file, onOpenGallery, galleryIndex, onDelete }: {
           <>
             <AuthImage src={src} alt={file.fileName} className="w-full h-full object-cover" />
             <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-              {loading ? <div className="h-5 w-5 border-2 border-white border-t-transparent rounded-full animate-spin" /> : <p className="text-[10px] text-white text-center px-1">🔍 ดูเต็มจอ</p>}
+              {loading
+                ? <div className="h-5 w-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                : <p className="text-[10px] text-white text-center px-1">🔍 ดูเต็มจอ</p>}
             </div>
           </>
         ) : (
           <div className="flex flex-col items-center justify-center gap-1 p-1 w-full h-full">
             <FileText className="h-7 w-7 text-muted-foreground group-hover:text-primary transition-colors" />
-            <span className="text-[10px] text-muted-foreground text-center leading-tight line-clamp-2 break-all px-1">{file.fileName}</span>
+            <span className="text-[10px] text-muted-foreground text-center leading-tight line-clamp-2 break-all px-1">
+              {file.fileName}
+            </span>
           </div>
         )}
       </div>
-      <button onClick={e => { e.stopPropagation(); onDelete(file.fileName) }}
+      {/* Delete button */}
+      <button
+        onClick={e => { e.stopPropagation(); onDelete(file.fileName) }}
         className="absolute -top-1.5 -right-1.5 z-10 w-5 h-5 rounded-full bg-destructive text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-md hover:scale-110"
         title="ลบไฟล์">
         <X className="h-3 w-3" />
@@ -327,7 +405,13 @@ function FilePreviewItem({ file, onOpenGallery, galleryIndex, onDelete }: {
 
 // ─── FilePreviewGrid ──────────────────────────────────────────────────────────
 
-function FilePreviewGrid({ files, onDelete }: { files: FileEntry[]; onDelete: (fileName: string) => void }) {
+function FilePreviewGrid({
+  files,
+  onDelete,
+}: {
+  files: FileEntry[]
+  onDelete: (fileName: string) => void
+}) {
   const [galleryOpen,  setGalleryOpen]  = useState(false)
   const [galleryStart, setGalleryStart] = useState(0)
 
@@ -335,6 +419,7 @@ function FilePreviewGrid({ files, onDelete }: { files: FileEntry[]; onDelete: (f
   if (visibleFiles.length === 0) return null
 
   const imageFiles = visibleFiles.filter(f => isImageFile(f.fileName))
+
   let imgCursor = 0
   const mapped = visibleFiles.map(f => {
     if (isImageFile(f.fileName)) return { file: f, galleryIndex: imgCursor++ }
@@ -355,38 +440,206 @@ function FilePreviewGrid({ files, onDelete }: { files: FileEntry[]; onDelete: (f
         ))}
       </div>
       {imageFiles.length > 0 && (
-        <ImageGalleryDialog files={imageFiles} initialIndex={galleryStart} open={galleryOpen} onClose={() => setGalleryOpen(false)} />
+        <ImageGalleryDialog
+          files={imageFiles}
+          initialIndex={galleryStart}
+          open={galleryOpen}
+          onClose={() => setGalleryOpen(false)}
+        />
       )}
     </>
   )
 }
 
+// ─── Sub-components ───────────────────────────────────────────────────────────
+
+function ReadOnlyField({ label, value }: { label: string; value?: string | null }) {
+  return (
+    <div className="space-y-1.5">
+      <label className="text-sm font-medium">{label}</label>
+      <div className="w-full border border-border rounded-lg px-3 py-2.5 bg-muted/40 text-sm text-muted-foreground min-h-[40px]">
+        {value || '-'}
+      </div>
+    </div>
+  )
+}
+
+function QuestionPicker({ onAdd, existingQuestionIds }: {
+  onAdd: (q: QuestionOption) => void
+  existingQuestionIds: number[]
+}) {
+  const [open, setOpen]       = useState(false)
+  const [keyword, setKeyword] = useState('')
+  const [items, setItems]     = useState<QuestionOption[]>([])
+  const [loading, setLoading] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', handler)
+    return () => document.removeEventListener('mousedown', handler)
+  }, [])
+
+  useEffect(() => { if (open) fetchQuestions(keyword) }, [open, keyword])
+
+  const fetchQuestions = async (kw: string) => {
+    setLoading(true)
+    try {
+      const params: Record<string, unknown> = { index: 0, size: 50 }
+      if (kw.trim()) params.keyword = kw.trim()
+      const res = await api.getInstance().get<any>('/api/question/get/page', { params })
+      setItems(
+        (res.data?.data ?? []).map((q: any) => ({
+          id:          q.id,
+          detail:      q.detail,
+          description: q.description ?? '',
+          isChoice:    q.isChoice ?? false,
+        }))
+      )
+    } catch { toast.error('Failed to fetch questions') }
+    finally { setLoading(false) }
+  }
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        onClick={() => setOpen(v => !v)}
+        className="flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-md border border-dashed border-primary text-primary hover:bg-primary/5 transition"
+      >
+        <Plus className="h-4 w-4" /> Add Question
+      </button>
+
+      {open && (
+        <div className="absolute left-0 top-full mt-1 z-50 w-[440px] rounded-xl border bg-background shadow-lg overflow-hidden">
+          <div className="flex items-center gap-2 px-3 py-2 border-b">
+            <Search className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <input
+              autoFocus
+              value={keyword}
+              onChange={e => setKeyword(e.target.value)}
+              placeholder="Search question..."
+              className="flex-1 text-sm bg-transparent outline-none placeholder:text-muted-foreground"
+            />
+          </div>
+
+          <div className="max-h-64 overflow-y-auto divide-y">
+            {loading && (
+              <div className="px-3 py-3 text-sm text-muted-foreground text-center">Loading...</div>
+            )}
+            {!loading && items.length === 0 && (
+              <div className="px-3 py-3 text-sm text-muted-foreground text-center">No results</div>
+            )}
+            {!loading && items.map(q => {
+              const already = existingQuestionIds.includes(q.id)
+              return (
+                <button
+                  key={q.id}
+                  type="button"
+                  disabled={already}
+                  onClick={() => { if (!already) { onAdd(q); setOpen(false) } }}
+                  className={`w-full text-left px-3 py-2.5 transition ${
+                    already ? 'opacity-40 cursor-not-allowed' : 'hover:bg-muted cursor-pointer'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium line-clamp-1">{q.detail}</p>
+                      {q.description && (
+                        <p className="text-xs text-muted-foreground line-clamp-1 mt-0.5">{q.description}</p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0 mt-0.5">
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                        q.isChoice ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-500'
+                      }`}>
+                        {q.isChoice ? 'Choice' : 'Text'}
+                      </span>
+                      {already && <Check className="h-4 w-4 text-emerald-500" />}
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ─── Main component ───────────────────────────────────────────────────────────
 
-function RouteComponent({ data }: any) {
-  const navigate  = useNavigate()
-  const { refId } = Route.useSearch()
-  const { t }     = useTranslation('checklist')
+function MachineEdit() {
+  const navigate        = useNavigate()
+  const { machineData } = Route.useLoaderData()
+  const { id, step } = Route.useSearch()
+  const { t }           = useTranslation('checklist')
+  const { role }        = useAuth()
 
-  // ใช้ข้อความสำรองถ้ายังไม่มี key แปลภาษา
+  // ── i18n options — value = API string, label = translated ─────────────────
+  const machineStatusOptions = [
+    { value: 'OPERATIONAL',       label: t('status_operational')       },
+    { value: 'UNDER MAINTENANCE', label: t('status_under_maintenance') },
+    ...(role === 'ADMIN' ? [
+      { value: 'CANCELED',  label: t('status_canceled')  },
+      { value: 'TRANSFER',  label: t('status_transfer')  },
+      { value: 'SCRAPPED',  label: t('status_scrapped')  },
+      { value: 'NOT FOUND', label: t('status_not_found') },
+    ] : []),
+  ]
+  const maintenanceOptions = [
+    { value: '6 MONTH', label: t('maintenance_6_month') },
+    { value: '3 MONTH', label: t('maintenance_3_month') },
+  ]
+  // ถ้ายังไม่มี key แปลภาษา ให้ใช้ข้อความสำรอง
   const tt = (key: string, fallback: string) => { const v = t(key); return v && v !== key ? v : fallback }
 
-  const [isSubmitting,     setIsSubmitting]     = useState(false)
-  const [currentStep,      setCurrentStep]      = useState('general')
-  const [errors,           setErrors]           = useState<Record<string, string>>({})
-  const [isLoadingRefData, setIsLoadingRefData] = useState(false)
+  const isNewOptions = [
+    { value: 'YES', label: t('is_new_yes') },
+    { value: 'NO',  label: t('is_new_no')  },
+  ]
+  const yesNoOptions = [
+    { value: 'YES', label: tt('yes', 'มี')    },
+    { value: 'NO',  label: tt('no',  'ไม่มี') },
+  ]
 
-  const [cachedMachineGroups, setCachedMachineGroups] = useState<any[]>([])
-  const [cachedMachineTypes,  setCachedMachineTypes]  = useState<MachineTypeOption[]>([])
-  const [cachedResponsible,   setCachedResponsible]   = useState<any[]>([])
-  const [cachedSupervisor,    setCachedSupervisor]    = useState<any[]>([])
-  const [cachedManager,       setCachedManager]       = useState<any[]>([])
-  const cachedDepartments = useRef<Array<{ value: string; label: string; businessUnit: string }>>([])
+  // รหัสแผนกจริงของเครื่อง (formData.department เก็บชื่อแผนกไว้แสดงผล)
+  const deptCode = String(machineData?.department ?? '').trim()
+
+  // ── State ─────────────────────────────────────────────────────────────────
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [currentStep,  setCurrentStep]  = useState('general')
+  const [errors,       setErrors]       = useState<Record<string, string>>({})
+  const [isLoading,    setIsLoading]    = useState(true)
+
+  const [cachedResponsible, setCachedResponsible] = useState<any[]>([])
+  const [cachedSupervisor,  setCachedSupervisor]  = useState<any[]>([])
+  const [cachedManager,     setCachedManager]     = useState<any[]>([])
+
+  const [checklists,            setChecklists]            = useState<ChecklistQuestion[]>([])
+  const [checklistLoading,      setChecklistLoading]      = useState(false)
+  const [deletingIds,           setDeletingIds]           = useState<number[]>([])
+  const [maintChecklists,       setMaintChecklists]       = useState<ChecklistQuestion[]>([])
+  const [maintChecklistLoading, setMaintChecklistLoading] = useState(false)
+  const [maintDeletingIds,      setMaintDeletingIds]      = useState<number[]>([])
+
+  const [calibrationId, setCalibrationId] = useState<number | null>(null)
+  // ── calibration — ช่องกรอกชุดเดียวกับหน้า calibration/edit (CalibrationFields) ──
+  const [calibration,  setCalibration]  = useState<CalibrationInput>(emptyCalibration)
+  const [calErrors,    setCalErrors]    = useState<Record<string, string>>({})
+  const [calUploading, setCalUploading] = useState(false)
+  const patchCalibration = (patch: Partial<CalibrationInput>) => {
+    setCalibration(prev => ({ ...prev, ...patch }))
+    setCalErrors({})
+  }
+  const [maintRounds,   setMaintRounds]   = useState<Record<number, MaintRoundInfo>>({})
 
   const [imageFiles,    setImageFiles]    = useState<FileEntry[]>([])
   const [instrFiles,    setInstrFiles]    = useState<FileEntry[]>([])
   const [warrantyFiles, setWarrantyFiles] = useState<FileEntry[]>([])
-
   const [isUploadingImages,   setIsUploadingImages]   = useState(false)
   const [isUploadingInstr,    setIsUploadingInstr]    = useState(false)
   const [isUploadingWarranty, setIsUploadingWarranty] = useState(false)
@@ -394,95 +647,247 @@ function RouteComponent({ data }: any) {
   const imageUploadingSet    = useRef<Set<string>>(new Set())
   const instrUploadingSet    = useRef<Set<string>>(new Set())
   const warrantyUploadingSet = useRef<Set<string>>(new Set())
-  const imageTimeoutRef    = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const instrTimeoutRef    = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const warrantyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const imageFilesRef    = useRef<FileEntry[]>([])
-  const instrFilesRef    = useRef<FileEntry[]>([])
-  const warrantyFilesRef = useRef<FileEntry[]>([])
+  const imageTimeoutRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const instrTimeoutRef      = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const warrantyTimeoutRef   = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const imageFilesRef        = useRef<FileEntry[]>([])
+  const instrFilesRef        = useRef<FileEntry[]>([])
+  const warrantyFilesRef     = useRef<FileEntry[]>([])
   useEffect(() => { imageFilesRef.current    = imageFiles    }, [imageFiles])
   useEffect(() => { instrFilesRef.current    = instrFiles    }, [instrFiles])
   useEffect(() => { warrantyFilesRef.current = warrantyFiles }, [warrantyFiles])
 
-  const machineStatusOptions = [
-    { value: 'OPERATIONAL',       label: t('status_operational') },
-    { value: 'UNDER MAINTENANCE', label: t('status_under_maintenance') },
-  ]
-  const maintenanceOptions = [
-    { value: '6 MONTH', label: t('maintenance_6_month') },
-    { value: '3 MONTH', label: t('maintenance_3_month') },
-  ]
-  const resetPeriodOptions = [
-    { value: 'WEEKLY',  label: t('reset_weekly') },
-    { value: 'MONTHLY', label: t('reset_monthly') },
-  ]
-  const resultOptions = [
-    { value: 'PASS', label: t('status_pass') },
-    { value: 'FAIL', label: t('status_not_pass') },
-  ]
-  const yesNoOptions = [{ value: 'YES', label: t('yes') }, { value: 'NO', label: t('no') }]
-  const isNewOptions = [
-    { value: 'YES', label: t('is_new_yes') },
-    { value: 'NO',  label: t('is_new_no')  },
-  ]
-
   const [formData, setFormData] = useState({
-    name: '', machineCode: '', brand: '', model: '', serialNumber: '',
+    name: '', machineCode: '', machineNumber: '', brand: '', model: '', serialNumber: '',
     machineGroup: '', machineGroupId: '', machineType: '', machineTypeId: '',
-    department: '', businessUnit: '', responsible: '', responsibleName: '',
-    supervisor: '', supervisorName: '', manager: '', managerName: '',
-    machineStatus: '', resetPeriod: '', certificatePeriod: '', registerId: '',
-    registerDate: '', note: '', maintenancePeriod: '',
+    department: '', maintenancePeriod: '',
     maintenance1: '', maintenance2: '', maintenance3: '', maintenance4: '',
-    // ── calibration (ตรงกับ calibration_record) ──
-    calibrationDueDate: '', calibrationStartDate: '', certificateDate: '',
-    calibrationBy: '', result: '', mpe: '', internalMpe: '', maxRepeatability: '',
-    resolution: '', minCapacity: '', maxCapacity: '', mpeRefer: '', referStandard: '',
-    correctionFactor: '', measurementRange: '', calibrationRemark: '',
-    hasWarranty: '', warrantyNote: '', warrantyExpireDate: '',
+    certificatePeriod: '',
+    // ── people ──
+    responsible: '', responsibleName: '',
+    supervisor:  '', supervisorName:  '',
+    manager:     '', managerName:     '',
+    machineStatus: '', resetPeriod: '', note: '',
+    cancelDate: '', reasonCancel: '',
     isNew: '',
-    // ── ได้จาก machine_type ที่เลือก ──
-    requireMaintenance: false,
-    requireCalibration: false,
-    equipmentCategory:  '',
+    // ── warranty ──
+    hasWarranty: '', warrantyNote: '', warrantyExpireDate: '',
   })
 
-  // ต้องประกาศหลัง formData เพราะ required ขึ้นกับประเภทเครื่องที่เลือก
-  const formSteps: FormStep[] = [
-    { id: 'general',     title: t('general'),     description: t('basic_information'),       required: true },
-    { id: 'maintenance', title: t('maintenance'), description: t('maintenance_information'), required: formData.requireMaintenance },
-    { id: 'calibration', title: t('calibration'), description: t('calibration_information'), required: formData.requireCalibration },
-  ]
-
-  useEffect(() => { window.scrollTo(0, 0) }, [])
-  useEffect(() => { if (refId) fetchRegisterData(refId) }, [refId])
+  // ── Load machine data ─────────────────────────────────────────────────────
   useEffect(() => {
-    fetchMachineGroup('')
-    fetchSupervisor('', 0)
-    fetchManager('', 0)
+    window.scrollTo(0, 0)
+    if (step) setCurrentStep(step)
   }, [])
+
   useEffect(() => {
-    const code = buildMachineCode()
-    if (code) setFormData(prev => ({ ...prev, machineCode: code }))
-  }, [formData.machineGroupId, formData.machineTypeId, formData.department])
+    if (!machineData) return
+    setIsLoading(true)
+    try {
+      setImageFiles(parseFiles(machineData.image))
+      setInstrFiles(parseFiles(machineData.workInstruction))
+      setWarrantyFiles(parseFiles(machineData.warrantyFiles))
 
-  const toStr     = (val: any): string => String(val ?? '').trim()
-  const getDeptCode = (dept: any): string => {
-    if (!dept) return ''
-    if (Array.isArray(dept)) return toStr(dept[0])
-    return toStr(dept)
-  }
-  const buildMachineCode = (
-    groupId = formData.machineGroupId,
-    typeId  = formData.machineTypeId,
-    dept    = formData.department,
-  ): string => {
-    const deptCode = getDeptCode(dept)
-    if (groupId && typeId && deptCode) return `${groupId}${typeId}-${deptCode}`
-    return formData.machineCode
+      // maintenance: เอาเฉพาะที่ไม่ถูกยกเลิก แล้วเลือกปีล่าสุดของแต่ละรอบ
+      const maintenanceData: Record<string, string> = {}
+      const rounds: Record<number, MaintRoundInfo> = {}
+      const maintList = machineData.maintenanceRecords ?? []
+      if (Array.isArray(maintList)) {
+        maintList
+          .filter((m: any) => !m.isCanceled && m.round)
+          .forEach((m: any) => {
+            const prev = rounds[m.round]
+            const newer = !prev
+              || String(m.years ?? '') > String(prev.years ?? '')
+              || (String(m.years ?? '') === String(prev.years ?? '') && m.id > prev.id)
+            if (newer) rounds[m.round] = {
+              id: m.id, round: m.round, years: m.years,
+              dueDate:    toDateString(m.dueDate),
+              planDate:   toDateString(m.planDate)   || null,
+              actualDate: toDateString(m.actualDate) || null,
+              status: m.status ?? null, maintenanceBy: m.maintenanceBy ?? null,
+              note: m.note ?? null, attachment: m.attachment ?? null,
+            }
+          })
+        Object.values(rounds).forEach(r => { if (r.dueDate) maintenanceData[`maintenance${r.round}`] = r.dueDate })
+      }
+      setMaintRounds(rounds)
+
+      // calibration: record ล่าสุดที่ยังไม่ถูกยกเลิก (backend เรียง id DESC มาแล้ว)
+      const calList: any[] = Array.isArray(machineData.calibrationRecords) ? machineData.calibrationRecords : []
+      const cal: any = calList.find(c => !c.isCanceled) ?? {}
+      setCalibrationId(cal?.id ?? null)
+      setCalibration(calibrationFromApi(cal?.id ? cal : null))
+
+      setFormData({
+        name:              machineData.machineName           ?? '',
+        machineCode:       machineData.machineCode           ?? '',
+        machineNumber:     machineData.machineNumber         ?? '',
+        brand:             machineData.brand                 ?? '',
+        model:             machineData.model                 ?? '',
+        serialNumber:      machineData.serialNumber          ?? '',
+        machineGroup:      machineData.machineGroupName      ?? '',
+        machineGroupId:    machineData.machineGroupId        ?? '',
+        machineType:       machineData.machineTypeName       ?? '',
+        machineTypeId:     machineData.machineTypeId         ?? '',
+        department:        machineData.departmentName ?? machineData.department ?? '',
+        maintenancePeriod: machineData.maintenancePeriod     ?? '',
+        maintenance1:      toDateString(maintenanceData.maintenance1),
+        maintenance2:      toDateString(maintenanceData.maintenance2),
+        maintenance3:      toDateString(maintenanceData.maintenance3),
+        maintenance4:      toDateString(maintenanceData.maintenance4),
+        certificatePeriod:    machineData.certificatePeriod  ?? '',
+        responsible:      String(machineData.responsiblePersonId ?? ''),
+        responsibleName:  machineData.responsiblePersonName  ?? '',
+        supervisor:       String(machineData.supervisorId    ?? ''),
+        supervisorName:   machineData.supervisorName         ?? '',
+        manager:          String(machineData.managerId       ?? ''),
+        managerName:      machineData.managerName            ?? '',
+        machineStatus:    machineData.machineStatus          ?? '',
+        resetPeriod:      machineData.resetPeriod            ?? '',
+        note:             machineData.note                   ?? '',
+        cancelDate:       toDateString(machineData.cancelDate),
+        reasonCancel:     machineData.reasonCancel           ?? '',
+        isNew: machineData.isNew === true ? 'YES' : machineData.isNew === false ? 'NO' : '',
+        hasWarranty:        machineData.hasWarranty          ?? '',
+        warrantyNote:       machineData.warrantyNote         ?? '',
+        warrantyExpireDate: toDateString(machineData.warrantyExpireDate),
+      })
+    } catch (e) {
+      console.error('Error loading machine data:', e)
+      toast.error('Failed to load machine data')
+    } finally {
+      setIsLoading(false)
+    }
+  }, [machineData])
+
+  useEffect(() => {
+    if (isLoading) return
+    const init = async () => {
+      if (cachedResponsible.length === 0) await fetchResponsible('', 0)
+      let supMembers = cachedSupervisor
+      if (!supMembers.length) { const r = await fetchSupervisor('', 0); supMembers = r.data }
+      let mgrMembers = cachedManager
+      if (!mgrMembers.length) { const r = await fetchManager('', 0); mgrMembers = r.data }
+      setFormData(prev => {
+        const supName = prev.supervisorName || supMembers.find(m => String(m.value) === prev.supervisor)?.fullName || ''
+        const mgrName = prev.managerName    || mgrMembers.find(m => String(m.value) === prev.manager)?.fullName    || ''
+        if (supName === prev.supervisorName && mgrName === prev.managerName) return prev
+        return { ...prev, supervisorName: supName, managerName: mgrName }
+      })
+    }
+    init()
+  }, [isLoading])
+
+  useEffect(() => {
+    if (currentStep === 'checklist'   && machineData?.machineCode) fetchChecklist()
+    if (currentStep === 'maintenance' && formData.machineCode)     fetchMaintChecklist()
+  }, [currentStep])
+
+  // ─── Checklist ─────────────────────────────────────────────────────────────
+
+  const fetchChecklist = async () => {
+    setChecklistLoading(true)
+    try {
+      const res = await api.getInstance().get<any>(`/api/machine-checklist/by-machine`, {
+        params: { machineCode: machineData.machineCode },
+      })
+      setChecklists(
+        (res.data?.data ?? []).map((item: any) => ({
+          id:          item.id,
+          questionId:  item.questionId,
+          detail:      item.question?.detail      ?? '',
+          description: item.question?.description ?? '',
+          resetTime:   item.resetTime             ?? '',
+          isChoice:    item.question?.isChoice    ?? item.isChoice ?? false,
+          checkStatus: item.checkStatus           ?? false,
+        }))
+      )
+    } catch { toast.error('Failed to load checklist') }
+    finally { setChecklistLoading(false) }
   }
 
-  // ─── File upload core ──────────────────────────────────────────────────────
+  const handleAddQuestion = async (q: QuestionOption) => {
+    try {
+      await api.getInstance().post('/api/machine-checklist', {
+        machineCode: machineData.machineCode,
+        questionId:  q.id,
+        checkStatus: false,
+        resetTime:   '0 0 0 * * 1',
+      })
+      toast.success('Question added')
+      fetchChecklist()
+    } catch (error: any) {
+      toast.error(error?.response?.data?.detail ?? error?.response?.data?.message ?? 'Failed to add question')
+    }
+  }
+
+  const handleDeleteChecklist = async (rowId: number) => {
+    setDeletingIds(prev => [...prev, rowId])
+    try {
+      await api.getInstance().delete('/api/machine-checklist', { data: [rowId] })
+      setChecklists(prev => prev.filter(c => c.id !== rowId))
+      toast.success('Removed')
+    } catch (error: any) {
+      toast.error(error?.response?.data?.detail ?? error?.response?.data?.message ?? 'Failed to remove')
+    } finally {
+      setDeletingIds(prev => prev.filter(i => i !== rowId))
+    }
+  }
+
+  // ─── Maintenance checklist ─────────────────────────────────────────────────
+
+  const fetchMaintChecklist = async () => {
+    setMaintChecklistLoading(true)
+    try {
+      const res = await api.getInstance().get<any>(`/api/maintenance-checklist/by-machine`, {
+        params: { machineCode: formData.machineCode },
+      })
+      const list = Array.isArray(res.data) ? res.data : []
+      setMaintChecklists(
+        list.map((item: any) => ({
+          id:          item.id,
+          questionId:  item.questionId,
+          detail:      item.question?.detail      ?? '',
+          description: item.question?.description ?? '',
+          resetTime:   item.resetTime             ?? '',
+          isChoice:    item.question?.isChoice    ?? item.isChoice ?? false,
+          checkStatus: item.checkStatus           ?? false,
+        }))
+      )
+    } catch { toast.error('Failed to load maintenance checklist') }
+    finally { setMaintChecklistLoading(false) }
+  }
+
+  const handleAddMaintQuestion = async (q: QuestionOption) => {
+    try {
+      await api.getInstance().post('/api/maintenance-checklist', {
+        machineCode: formData.machineCode,
+        questionId:  q.id,
+        checkStatus: false,
+        resetTime:   '0 0 0 * * 1',
+      })
+      toast.success('Question added')
+      fetchMaintChecklist()
+    } catch (error: any) {
+      toast.error(error?.response?.data?.detail ?? error?.response?.data?.message ?? 'Failed to add question')
+    }
+  }
+
+  const handleDeleteMaintChecklist = async (rowId: number) => {
+    setMaintDeletingIds(prev => [...prev, rowId])
+    try {
+      await api.getInstance().delete('/api/maintenance-checklist', { data: [rowId] })
+      setMaintChecklists(prev => prev.filter(c => c.id !== rowId))
+      toast.success('Removed')
+    } catch (error: any) {
+      toast.error(error?.response?.data?.detail ?? error?.response?.data?.message ?? 'Failed to remove')
+    } finally {
+      setMaintDeletingIds(prev => prev.filter(i => i !== rowId))
+    }
+  }
+
+  // ─── File upload ───────────────────────────────────────────────────────────
 
   const uploadSingleFile = async (file: File): Promise<FileEntry> => {
     const fd = new FormData()
@@ -525,316 +930,176 @@ function RouteComponent({ data }: any) {
   }
 
   const handleImagesChange = (files: File[]) => {
-    const real = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
+    const realFiles = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
     if (imageTimeoutRef.current) clearTimeout(imageTimeoutRef.current)
     imageTimeoutRef.current = setTimeout(() => {
-      if (real?.length && !isUploadingImages)
-        handleFileUpload(real, imageFilesRef, setImageFiles, imageUploadingSet, setIsUploadingImages)
+      if (realFiles.length && !isUploadingImages)
+        handleFileUpload(realFiles, imageFilesRef, setImageFiles, imageUploadingSet, setIsUploadingImages)
     }, 100)
   }
+
   const handleInstructionsChange = (files: File[]) => {
-    const real = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
+    const realFiles = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
     if (instrTimeoutRef.current) clearTimeout(instrTimeoutRef.current)
     instrTimeoutRef.current = setTimeout(() => {
-      if (real?.length && !isUploadingInstr)
-        handleFileUpload(real, instrFilesRef, setInstrFiles, instrUploadingSet, setIsUploadingInstr)
+      if (realFiles.length && !isUploadingInstr)
+        handleFileUpload(realFiles, instrFilesRef, setInstrFiles, instrUploadingSet, setIsUploadingInstr)
     }, 100)
   }
-  const handleWarrantyChange = (files: File[]) => {
-    const real = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
+
+  const markForDelete = (
+    fileId:   string,
+    setFiles: React.Dispatch<React.SetStateAction<FileEntry[]>>,
+  ) => {
+    setFiles(prev => prev.map(f =>
+      f.fileName === fileId ? { ...f, _markedForDelete: true } : f
+    ))
+  }
+
+  const handleWarrantyFilesChange = (files: File[]) => {
+    const realFiles = files.filter(f => f instanceof File && f.size > 0 && f.lastModified > 0)
     if (warrantyTimeoutRef.current) clearTimeout(warrantyTimeoutRef.current)
     warrantyTimeoutRef.current = setTimeout(() => {
-      if (real?.length && !isUploadingWarranty)
-        handleFileUpload(real, warrantyFilesRef, setWarrantyFiles, warrantyUploadingSet, setIsUploadingWarranty)
+      if (realFiles.length && !isUploadingWarranty)
+        handleFileUpload(realFiles, warrantyFilesRef, setWarrantyFiles, warrantyUploadingSet, setIsUploadingWarranty)
     }, 100)
   }
 
-  const markForDelete = (fileId: string, setFiles: React.Dispatch<React.SetStateAction<FileEntry[]>>) => {
-    setFiles(prev => prev.map(f => f.fileName === fileId ? { ...f, _markedForDelete: true } : f))
-  }
-
-  const handleDeleteImage    = (fileId: string) => markForDelete(fileId, setImageFiles)
-  const handleDeleteInstr    = (fileId: string) => markForDelete(fileId, setInstrFiles)
-  const handleDeleteWarranty = (fileId: string) => markForDelete(fileId, setWarrantyFiles)
-
-  const handleWarrantyToggle = (val: string) => {
-    handleInputChange('hasWarranty', val)
-    if (val === 'NO') {
-      handleInputChange('warrantyNote', '')
-      handleInputChange('warrantyExpireDate', '')
-      setWarrantyFiles(prev => prev.map(f => ({ ...f, _markedForDelete: true })))
-    }
-  }
+  const handleDeleteImage       = (fileId: string) => markForDelete(fileId, setImageFiles)
+  const handleDeleteInstruction = (fileId: string) => markForDelete(fileId, setInstrFiles)
+  const handleDeleteWarranty    = (fileId: string) => markForDelete(fileId, setWarrantyFiles)
 
   const handleDownloadFile = (file: any) => {
     const fileName = file?.fileName ?? file?.name
     if (!fileName) { toast.error(t('file_not_found')); return }
     const url = file?.fileUrl || `/api/files/download/${encodeURIComponent(fileName)}`
-    window.open(`${API_BASE}${url}`, '_blank')
+    window.open(`${import.meta.env.VITE_API_URL}${url}`, '_blank')
   }
 
-  // ─── Fetch register ────────────────────────────────────────────────────────
+  // ─── Form validation ───────────────────────────────────────────────────────
 
-  const fetchRegisterData = async (id: number) => {
-    try {
-      setIsLoadingRefData(true)
-      const response = await api.get<any>(`/api/register/${id}`)
-      const d = response?.data
-      if (!d) return
-
-      let maintenancePeriod = '', maintenance1 = '', maintenance2 = '', maintenance3 = '', maintenance4 = ''
-      if (d.maintenance) {
-        try {
-          const items = typeof d.maintenance === 'string' ? JSON.parse(d.maintenance) : d.maintenance
-          if (items?.length >= 4) maintenancePeriod = '3 MONTH'
-          else if (items?.length >= 2) maintenancePeriod = '6 MONTH'
-          maintenance1 = toDateString(items?.[0]?.dueDate)
-          maintenance2 = toDateString(items?.[1]?.dueDate)
-          maintenance3 = toDateString(items?.[2]?.dueDate)
-          maintenance4 = toDateString(items?.[3]?.dueDate)
-        } catch {}
-      }
-
-      // calibration ใน register เป็น JSON — รองรับทั้งชื่อ field ใหม่ (ตาม calibration_record) และชื่อเก่า
-      let cal: Record<string, string> = {}
-      if (d.calibration) {
-        try {
-          const items = typeof d.calibration === 'string' ? JSON.parse(d.calibration) : d.calibration
-          const c = Array.isArray(items) ? items[0] : items
-          if (c) cal = {
-            calibrationDueDate:   toDateString(c.dueDate),
-            calibrationStartDate: toDateString(c.startDate),
-            certificateDate:      toDateString(c.certificateDate),
-            calibrationBy:        c.calibrationBy    ?? '',
-            result:               c.result           ?? c.results ?? '',
-            mpe:                  c.mpe              ?? '',
-            internalMpe:          c.internalMpe      ?? '',
-            maxRepeatability:     c.maxRepeatability ?? '',
-            resolution:           c.resolution       ?? '',
-            minCapacity:          c.minCapacity      ?? '',
-            maxCapacity:          c.maxCapacity      ?? '',
-            mpeRefer:             c.mpeRefer         ?? '',
-            referStandard:        c.referStandard    ?? '',
-            correctionFactor:     c.correctionFactor ?? '',
-            measurementRange:     c.measurementRange ?? c.measuringRange ?? '',
-            calibrationRemark:    c.remark           ?? '',
-          }
-        } catch {}
-      }
-
-      if (d.attachment) {
-        try {
-          const files: any[] = typeof d.attachment === 'string' ? JSON.parse(d.attachment) : d.attachment
-          setImageFiles(files.filter(f => IMAGE_EXTS.has(f.fileType?.toLowerCase() ?? '')).map(f => ({ ...f, _fromRegister: true })))
-        } catch {}
-      }
-      if (d.workInstruction) {
-        try {
-          const files: any[] = typeof d.workInstruction === 'string' ? JSON.parse(d.workInstruction) : d.workInstruction
-          setInstrFiles(files.filter(f => !!f.fileName).map(f => ({ ...f, _fromRegister: true })))
-        } catch {}
-      }
-
-      let wFiles: any[] = []
-      if (d.warrantyFiles) {
-        try { wFiles = typeof d.warrantyFiles === 'string' ? JSON.parse(d.warrantyFiles) : d.warrantyFiles } catch {}
-      }
-      if (wFiles.length) setWarrantyFiles(wFiles.map(f => ({ ...f, _fromRegister: true })))
-
-      let businessUnit = ''
-      if (d.department) {
-        try {
-          const deptRes = await api.get<any>('/api/department/get/list', { params: { index: 0, size: 100 } })
-          const found = (deptRes?.data || []).find((dept: any) => dept.departmentCode === d.department)
-          businessUnit = found?.businessUnit || ''
-        } catch {}
-      }
-
-      const supId = d.supervisorId ? String(d.supervisorId) : ''
-      const mgrId = d.managerId    ? String(d.managerId)    : ''
-      let supName = '', mgrName = ''
-      if (supId || mgrId) {
-        try {
-          let supMembers = cachedSupervisor
-          if (!supMembers.length) { const r = await fetchSupervisor('', 0); supMembers = r.data }
-          let mgrMembers = cachedManager
-          if (!mgrMembers.length) { const r = await fetchManager('', 0); mgrMembers = r.data }
-          if (supId) supName = supMembers.find(m => String(m.value) === supId)?.fullName ?? ''
-          if (mgrId) mgrName = mgrMembers.find(m => String(m.value) === mgrId)?.fullName ?? ''
-        } catch {}
-      }
-
-      setFormData(prev => ({
-        ...prev,
-        name: d.machineName || '', brand: d.brand || '', model: d.model || '',
-        serialNumber: d.serialNumber || '', department: d.department || '', businessUnit,
-        responsible: d.responsibleId ? String(d.responsibleId) : '', responsibleName: d.responsibleName || '',
-        supervisor: supId, supervisorName: supName, manager: mgrId, managerName: mgrName,
-        registerId: String(id), registerDate: toDateString(new Date()),
-        maintenancePeriod, maintenance1, maintenance2, maintenance3, maintenance4,
-        ...cal,
-        hasWarranty: d.hasWarranty || '', warrantyNote: d.warrantyNote || '',
-        warrantyExpireDate: toDateString(d.warrantyExpireDate),
-        // สร้างจาก register → ใช้ค่าที่เลือกไว้ใน register (เครื่องเดียวกัน)
-        isNew: d.isNew === true ? 'YES' : d.isNew === false ? 'NO' : '',
-      }))
-      toast.success(t('register_data_loaded'))
-    } catch { toast.error(t('failed_to_load_register')) }
-    finally { setIsLoadingRefData(false) }
-  }
-
-  // ─── Validation ────────────────────────────────────────────────────────────
-
-  const getGeneralErrors = (): Record<string, string> => {
+  const validateRequiredFields = () => {
     const e: Record<string, string> = {}
-    if (!formData.name.trim())             e.name          = t('machine_name_required')
-    if (!formData.machineGroupId.trim())   e.machineGroup  = t('machine_group_required')
-    if (!formData.machineTypeId.trim())    e.machineType   = t('machine_type_required')
-    if (!getDeptCode(formData.department)) e.department    = t('department_required')
-    if (!formData.machineStatus.trim())    e.machineStatus = t('machine_status_required')
-    if (!formData.resetPeriod.trim())      e.resetPeriod   = t('reset_period_required')
-    if (!buildMachineCode())               e.machineCode   = t('machine_code_required')
-    if (!String(formData.responsible ?? '').trim()) e.responsible = t('responsible_required')
-    if (!String(formData.hasWarranty ?? '').trim()) e.hasWarranty = t('has_warranty_required')
-    if (formData.hasWarranty === 'YES' && !String(formData.warrantyNote ?? '').trim()) e.warrantyNote = t('warranty_note_required')
-    if (!String(formData.isNew ?? '').trim()) e.isNew = t('is_new_required')
-    return e
+    if (!formData.machineStatus.trim()) e.machineStatus = t('machine_status_required')
+    if (!formData.isNew.trim())         e.isNew         = t('is_new_required')
+    setErrors(e)
+    return Object.keys(e).length === 0
   }
 
-  /** บังคับเมื่อ machine_type.is_maintenance = true */
-  const getMaintenanceErrors = (): Record<string, string> => {
-    const e: Record<string, string> = {}
-    if (!formData.requireMaintenance) return e
-    if (!formData.maintenancePeriod) {
-      e.maintenancePeriod = tt('maintenance_period_required', 'กรุณาเลือกรอบบำรุงรักษา')
-      return e
-    }
-    for (let i = 1; i <= maintenanceRounds(formData.maintenancePeriod); i++) {
-      if (!(formData as any)[`maintenance${i}`])
-        e[`maintenance${i}`] = tt('maintenance_date_required', 'กรุณาระบุวันที่บำรุงรักษา')
-    }
-    return e
-  }
+  /** is_calibration มาจาก machine_type (MachineService.getById) */
+  const requireCalibration = machineData?.isCalibration === true
+  /** แก้ due date ของ record ที่มีอยู่ได้เฉพาะ ADMIN (เหมือนหน้า calibration/edit) */
+  const calDueDateLocked   = !!calibrationId && role !== 'ADMIN'
 
-  /** บังคับเมื่อ machine_type.is_calibration = true */
-  const getCalibrationErrors = (): Record<string, string> => {
-    const e: Record<string, string> = {}
-    if (!formData.requireCalibration) return e
-    if (!formData.calibrationDueDate)
-      e.calibrationDueDate = tt('calibration_due_date_required', 'กรุณาระบุวันครบกำหนดสอบเทียบ')
-    return e
-  }
-
-  /** คืน id ของ step แรกที่มี error หรือ null ถ้าผ่านทั้งหมด */
-  const validateRequiredFields = (): string | null => {
-    const genErr   = getGeneralErrors()
-    const maintErr = getMaintenanceErrors()
-    const calErr   = getCalibrationErrors()
-    setErrors({ ...genErr, ...maintErr, ...calErr })
-    if (Object.keys(genErr).length)   return 'general'
-    if (Object.keys(maintErr).length) return 'maintenance'
-    if (Object.keys(calErr).length)   return 'calibration'
-    return null
-  }
-
-  const isGeneralValid = () => Object.keys(getGeneralErrors()).length === 0
-
-  const isFormValid = () =>
-    isGeneralValid()
-    && Object.keys(getMaintenanceErrors()).length === 0
-    && Object.keys(getCalibrationErrors()).length === 0
-
+  const isFormValid   = () => !!formData.machineStatus && !!formData.isNew
   const getStepStatus = (stepId: string): 'complete' | 'error' | 'incomplete' | 'empty' => {
-    const hasErr = (fields: string[]) => Object.keys(errors).some(k => fields.includes(k))
     if (stepId === 'general') {
-      if (hasErr(GENERAL_FIELDS)) return 'error'
-      return isGeneralValid() ? 'complete' : 'incomplete'
-    }
-    if (stepId === 'maintenance') {
-      if (!formData.requireMaintenance) return 'empty'
-      if (hasErr(MAINT_FIELDS)) return 'error'
-      return Object.keys(getMaintenanceErrors()).length ? 'incomplete' : 'complete'
+      if (errors.machineStatus || errors.isNew) return 'error'
+      return isFormValid() ? 'complete' : 'incomplete'
     }
     if (stepId === 'calibration') {
-      if (!formData.requireCalibration) return 'empty'
-      if (hasErr(CAL_FIELDS)) return 'error'
-      return Object.keys(getCalibrationErrors()).length ? 'incomplete' : 'complete'
+      if (Object.keys(calErrors).length) return 'error'
+      if (!requireCalibration && !calibration.dueDate) return 'empty'
+      return Object.keys(validateCalibration(calibration, requireCalibration)).length ? 'incomplete' : 'complete'
     }
     return 'empty'
   }
 
-  const FieldError = ({ name }: { name: string }) =>
-    errors[name] ? <p className="text-sm text-destructive mt-1">{errors[name]}</p> : null
-
   // ─── Build DTO ─────────────────────────────────────────────────────────────
 
   const buildMachineDTO = (resolvedImages: FileEntry[], resolvedInstrs: FileEntry[], resolvedWarranty: FileEntry[]) => {
-    const toFileItem = (f: FileEntry) => ({
-      fileName: f.fileName, fileUrl: f.fileUrl ?? toDisplayUrl(f),
-      fileType: f.fileType, fileSize: f.fileSize, uploadedBy: (f as any).uploadedBy ?? null,
-    })
-    const deptCode    = getDeptCode(formData.department)
-    const machineCode = buildMachineCode()
-    // ชื่อ field ตรงกับ CalibrationDTO / calibration_record
-    const calibrationDTO = formData.calibrationDueDate ? {
-      machineName:      formData.name,
-      dueDate:          toLocalDate(formData.calibrationDueDate),
-      startDate:        toLocalDate(formData.calibrationStartDate),
-      certificateDate:  toLocalDate(formData.certificateDate),
-      calibrationBy:    formData.calibrationBy     || null,
-      result:           formData.result            || null,
-      mpe:              formData.mpe               || null,
-      internalMpe:      formData.internalMpe       || null,
-      maxRepeatability: formData.maxRepeatability  || null,
-      resolution:       formData.resolution        || null,
-      minCapacity:      formData.minCapacity       || null,
-      maxCapacity:      formData.maxCapacity       || null,
-      mpeRefer:         formData.mpeRefer          || null,
-      referStandard:    formData.referStandard     || null,
-      correctionFactor: formData.correctionFactor  || null,
-      measurementRange: formData.measurementRange  || null,
-      remark:           formData.calibrationRemark || null,
-    } : null
-    const rounds = maintenanceRounds(formData.maintenancePeriod)
+    const toFileJson = (files: FileEntry[]): string =>
+      files.length
+        ? JSON.stringify(files.map(f => ({
+            fileName:   f.fileName,
+            fileUrl:    f.fileUrl ?? toDisplayUrl(f),
+            fileType:   f.fileType,
+            fileSize:   f.fileSize,
+            uploadedBy: f.uploadedBy ?? null,
+          })))
+        : ''
+
+    const nonActive    = isNonActiveStatus(formData.machineStatus)
+    const wasNonActive = isNonActiveStatus(machineData?.machineStatus ?? '')
+    // เครื่องที่ non-active อยู่แล้ว → คงวันยกเลิกเดิม, เพิ่งเปลี่ยนเป็น non-active → วันนี้
+    const cancelDate   = nonActive ? (wasNonActive && formData.cancelDate ? formData.cancelDate : todayLocal()) : null
+    // กลับมา active จาก OUT OF SERVICE → เริ่มรอบตรวจใหม่
+    const checkStatus  = nonActive ? 'OUT OF SERVICE' : (wasNonActive ? 'PENDING' : undefined)
+
+    // backend ลบเฉพาะรอบที่ยังไม่ทำ (actual_date IS NULL) แล้วสร้างใหม่จาก list นี้
+    // → ห้ามส่งรอบที่ทำเสร็จแล้ว (จะเกิดซ้ำ) และต้องส่งข้อมูลเดิมของรอบที่ยังไม่ทำกลับไปด้วย (ไม่งั้นหาย)
+    const rounds = formData.maintenancePeriod === '3 MONTH' ? 4 : formData.maintenancePeriod === '6 MONTH' ? 2 : 0
     const maintenanceList: any[] = []
     for (let i = 1; i <= rounds; i++) {
-      const due = toLocalDate((formData as any)[`maintenance${i}`])
-      if (!due) continue
+      const existing = maintRounds[i]
+      if (existing?.actualDate) continue
+      const iso = toISOPreservingDate((formData as any)[`maintenance${i}`])
+      if (!iso) continue
       maintenanceList.push({
-        machineName: formData.name, years: due.slice(0, 4), round: i,
-        dueDate: due, status: 'On Time',
-        planDate: null, actualDate: null, maintenanceBy: null, note: null, attachment: null,
+        machineName:   formData.name,
+        years:         iso.slice(0, 4),
+        round:         i,
+        dueDate:       iso,
+        planDate:      existing?.planDate      ?? null,
+        actualDate:    null,
+        status:        existing?.status        ?? 'On Time',
+        maintenanceBy: existing?.maintenanceBy ?? null,
+        note:          existing?.note          ?? null,
+        attachment:    existing?.attachment    ?? null,
       })
     }
-    const allImages   = resolvedImages.map(toFileItem)
-    const allInstrs   = resolvedInstrs.map(toFileItem)
-    const allWarranty = resolvedWarranty.map(f => ({ ...toFileItem(f), category: 'WARRANTY' }))
+
+    // ชื่อ field ตรงกับ CalibrationDTO / calibration_record
+    // clearEmpty=true: ช่องข้อความที่ลบให้ว่างส่ง '' → backend (COALESCE) ล้างค่าได้
+    const calibrationDTO = calibration.dueDate ? {
+      ...(calibrationId ? { id: calibrationId } : {}),
+      machineName: formData.name,
+      ...calibrationToDTO(calibration, true),
+    } : null
+
+    const hasWarranty = formData.hasWarranty === 'YES'
+
     return {
-      machineName: formData.name, machineCode,
-      brand: formData.brand || null, model: formData.model || null, serialNumber: formData.serialNumber || null,
-      department: deptCode || null, businessUnit: formData.businessUnit || null,
-      // isCalibration ไม่ส่งแล้ว — ใช้ machine_type.is_calibration แทน
-      responsiblePersonId:   formData.responsible ? Number(formData.responsible) : null,
+      id,
+      machineName:           formData.name,
+      machineCode:           formData.machineCode,
+      machineNumber:         formData.machineNumber  || null,
+      brand:                 formData.brand          || null,
+      model:                 formData.model          || null,
+      serialNumber:          formData.serialNumber   || null,
+      department:            machineData?.department || null,
+      machineGroupId:        formData.machineGroupId || null,
+      groups:                formData.machineGroup   || null,
+      machineTypeId:         formData.machineTypeId  || null,
+      machineTypeName:       formData.machineType    || null,
+      responsiblePersonId:   formData.responsible  ? Number(formData.responsible)  : null,
+      supervisorId:          formData.supervisor   ? Number(formData.supervisor)   : null,
+      managerId:             formData.manager      ? Number(formData.manager)      : null,
       responsiblePersonName: formData.responsibleName || null,
-      supervisorId:          formData.supervisor  ? Number(formData.supervisor)  : null,
-      supervisorName:        formData.supervisorName || null,
-      managerId:             formData.manager     ? Number(formData.manager)     : null,
-      managerName:           formData.managerName || null,
-      machineStatus: formData.machineStatus || null, machineGroupId: formData.machineGroupId || null,
-      groups: formData.machineGroup || null, machineTypeId: formData.machineTypeId || null,
-      machineTypeName: formData.machineType || null, maintenancePeriod: formData.maintenancePeriod || null,
-      certificatePeriod: formData.certificatePeriod || null, resetPeriod: formData.resetPeriod || null,
-      registerId: formData.registerId || null, registerDate: toLocalDate(formData.registerDate),
-      calibration: calibrationDTO, maintenanceList: maintenanceList.length ? maintenanceList : null,
-      image:           allImages.length ? JSON.stringify(allImages) : null,
-      workInstruction: allInstrs.length ? JSON.stringify(allInstrs) : null,
-      // backend เขียนทับ note เป็น REF:REGISTER-<id> เมื่อมี registerId
-      note: refId ? `REF:REGISTER-${refId}` : (formData.note.trim() || null),
-      hasWarranty: formData.hasWarranty || null,
-      warrantyNote: formData.hasWarranty === 'YES' ? (formData.warrantyNote || null) : null,
-      warrantyExpireDate: formData.hasWarranty === 'YES' ? toLocalDateTime(formData.warrantyExpireDate) : null,
-      warrantyFiles: formData.hasWarranty === 'YES' && allWarranty.length ? JSON.stringify(allWarranty) : null,
-      isNew: formData.isNew === 'YES',
+      supervisorName:        formData.supervisorName  || null,
+      managerName:           formData.managerName     || null,
+      machineStatus:         formData.machineStatus   || null,
+      checkStatus,
+      cancelDate,
+      reasonCancel:          nonActive ? (formData.reasonCancel || null) : null,
+      resetPeriod:           formData.resetPeriod       || null,
+      maintenancePeriod:     formData.maintenancePeriod || null,
+      note:                  formData.note              || null,
+      // ฟิลด์ที่ backend ไม่ได้ส่งค่าเดิมกลับ ต้องส่งไปเอง ไม่งั้นค่าในฐานข้อมูลถูกล้าง/ไม่ถูกต้อง
+      businessUnit:          machineData?.businessUnit  || null,
+      registerId:            machineData?.registerId    || null,
+      registerDate:          toISOPreservingDate(machineData?.registerDate),
+      certificatePeriod:     formData.certificatePeriod || null,
+      // warranty: backend ตั้ง warranty_note/expire/files = null ถ้า hasWarranty ≠ 'YES'
+      hasWarranty:           formData.hasWarranty || null,
+      warrantyNote:          hasWarranty ? (formData.warrantyNote || null) : null,
+      warrantyExpireDate:    hasWarranty ? toLocalDateTime(formData.warrantyExpireDate) : null,
+      warrantyFiles:         hasWarranty ? (toFileJson(resolvedWarranty) || null) : null,
+      image:           toFileJson(resolvedImages),
+      workInstruction: toFileJson(resolvedInstrs),
+      maintenanceList:  maintenanceList.length ? maintenanceList : null,
+      calibration:      calibrationDTO,
+      isNew:            formData.isNew ? formData.isNew === 'YES' : null,
     }
   }
 
@@ -842,211 +1107,96 @@ function RouteComponent({ data }: any) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (isSubmitting) return
-    const errorStep = validateRequiredFields()
-    if (errorStep) { setCurrentStep(errorStep); toast.error(t('fill_required_fields')); return }
+    if (!validateRequiredFields()) {
+      setCurrentStep('general')
+      toast.error(t('fill_required_fields'))
+      return
+    }
+    const calErr = validateCalibration(calibration, requireCalibration)
+    setCalErrors(calErr)
+    if (Object.keys(calErr).length) {
+      setCurrentStep('calibration')
+      toast.error(t('fill_required_fields'))
+      return
+    }
+    if (calUploading) { setCurrentStep('calibration'); toast.warning(t('uploading')); return }
     setIsSubmitting(true)
     try {
-      const filesToDeleteFromDisk = [
-        ...imageFiles.filter(f => f._markedForDelete && !f._fromRegister),
-        ...instrFiles.filter(f => f._markedForDelete && !f._fromRegister),
-        ...warrantyFiles.filter(f => f._markedForDelete && !f._fromRegister),
-      ]
-      await Promise.allSettled(
-        filesToDeleteFromDisk.map(f =>
+      const imagesToDelete = imageFiles.filter(f => f._markedForDelete)
+      const instrsToDelete = instrFiles.filter(f => f._markedForDelete)
+      // ไม่มีประกันแล้ว → backend ล้าง warranty_files ทิ้ง จึงลบไฟล์ทั้งหมดบน disk ด้วย
+      const warrantyToDelete = formData.hasWarranty === 'YES'
+        ? warrantyFiles.filter(f => f._markedForDelete)
+        : warrantyFiles
+      const activeImages   = activeFiles(imageFiles)
+      const activeInstrs   = activeFiles(instrFiles)
+      const activeWarranty = activeFiles(warrantyFiles)
+
+      const deleteResults = await Promise.allSettled([
+        ...imagesToDelete.map(f =>
           api.delete(`/api/files/delete/${encodeURIComponent(f.fileName)}`)
-            .catch(err => console.warn('Failed to delete from disk:', f.fileName, err))
-        )
-      )
-      const resolvedImages   = activeFiles(imageFiles)
-      const resolvedInstrs   = activeFiles(instrFiles)
-      const resolvedWarranty = activeFiles(warrantyFiles)
-      const raw = await api.post('/api/machine/create', buildMachineDTO(resolvedImages, resolvedInstrs, resolvedWarranty))
-      const resData: ApiResponse<CreateMachineResult> =
-        (raw as any)?.success !== undefined || (raw as any)?.code !== undefined ? (raw as any) : (raw as any)?.data
-      if (!isApiSuccess(resData)) {
-        toast.error(t('failed_to_create_machine'), { description: getApiErrorMessage(resData) })
-        return
-      }
-      const savedId = resData?.data?.id
-      if (savedId) {
-        api.post(`/api/machine/${savedId}/sync-to-lark`).catch(err => console.warn('[sync-to-lark] failed:', err))
-      }
-      toast.success(t('machine_created'))
-      setTimeout(() => {
-        if (savedId) {
-          navigate({ to: '/checklist/machine/edit', search: { id: savedId, step: 'checklist' } })
-        } else {
-          navigate({ to: '/checklist/machine' })
-        }
-      }, 1000)
+            .catch(err => console.warn('Failed to delete image from disk:', f.fileName, err))
+        ),
+        ...instrsToDelete.map(f =>
+          api.delete(`/api/files/delete/${encodeURIComponent(f.fileName)}`)
+            .catch(err => console.warn('Failed to delete instruction from disk:', f.fileName, err))
+        ),
+        ...warrantyToDelete.map(f =>
+          api.delete(`/api/files/delete/${encodeURIComponent(f.fileName)}`)
+            .catch(err => console.warn('Failed to delete warranty file from disk:', f.fileName, err))
+        ),
+      ])
+
+      const failedDeletes = deleteResults.filter(r => r.status === 'rejected').length
+      if (failedDeletes > 0) console.warn(`${failedDeletes} file(s) could not be deleted from disk`)
+
+      // backend ตอบ 200 แม้ validate ไม่ผ่าน (success=false) → ต้องเช็กเอง
+      const res: any = await api.put('/api/machine/update', buildMachineDTO(activeImages, activeInstrs, activeWarranty))
+      if (res?.success === false) throw new Error(res?.message || res?.code || 'Update failed')
+      await api.post(`/api/machine/${id}/sync-to-lark`)
+
+      toast.success(t('machine_updated'))
+      setTimeout(() => navigate({ to: '/checklist/machine' }), 1000)
     } catch (error: any) {
-      const serverMsg = error?.response?.data?.message || error?.response?.data?.code || error?.message || t('unknown_error')
-      toast.error(t('failed_to_create_machine'), { description: serverMsg })
+      toast.error(t('failed_to_update_machine'), {
+        description: error.response?.data?.message || error.message,
+      })
     } finally {
       setIsSubmitting(false)
     }
   }
 
-  const handleInputChange = (field: string, value: any) => {
+  // ─── Field helpers ─────────────────────────────────────────────────────────
+
+  const setField = (field: string, value: any) => {
     setFormData(prev => ({ ...prev, [field]: value }))
     if (errors[field]) { const e = { ...errors }; delete e[field]; setErrors(e) }
   }
 
-  // ─── Fetch helpers ─────────────────────────────────────────────────────────
+  // ─── Member fetch ──────────────────────────────────────────────────────────
 
-  const fetchMachineGroup = async (keyword: string) => {
-    try {
-      const params: any = {}; if (keyword.trim()) params.keyword = keyword.trim()
-      const response = await api.get<any>('/api/type/groups/distinct', { params })
-      const arr: any[] = Array.isArray(response) ? response : Object.values(response).filter(v => v && typeof v === 'object' && 'machineGroupId' in (v as any))
-      const data = arr.filter(i => i?.machineGroupId && i?.machineGroupName?.trim())
-        .map(i => ({ label: i.machineGroupName, value: String(i.machineGroupId), id: String(i.machineGroupId) }))
-        .sort((a, b) => a.id.localeCompare(b.id))
-      setCachedMachineGroups(data)
-      return { data, hasMore: false }
-    } catch { toast.error(t('data_fetch_failed')); return { data: [], hasMore: false } }
-  }
-
-  const fetchMachineTypeByGroup = async (groupId: string): Promise<{ data: MachineTypeOption[]; hasMore: boolean }> => {
-    if (!groupId) return { data: [], hasMore: false }
-    try {
-      const response = await api.get<any>('/api/type/types/by-group', { params: { machineGroupId: groupId, index: 0, size: 100 } })
-      const arr: any[] = Array.isArray(response?.data) ? response.data : []
-      const data: MachineTypeOption[] = arr.filter(i => i?.machineTypeId && i?.machineTypeName?.trim())
-        .map(i => ({
-          label:             i.machineTypeName,
-          value:             String(i.machineTypeId),
-          id:                String(i.machineTypeId),
-          groupId:           String(i.machineGroupId),
-          isMaintenance:     i.isMaintenance === true,
-          isCalibration:     i.isCalibration === true,
-          equipmentCategory: i.equipmentCategory ?? null,
-        }))
-        .sort((a, b) => a.id.localeCompare(b.id))
-      setCachedMachineTypes(data)
-      return { data, hasMore: false }
-    } catch { toast.error(t('data_fetch_failed')); return { data: [], hasMore: false } }
-  }
-
-  const fetchMachineType = async (keyword: string, _index: number) => {
-    const result = await fetchMachineTypeByGroup(formData.machineGroupId)
-    if (keyword.trim()) return { data: result.data.filter(i => i.label.toLowerCase().includes(keyword.toLowerCase())), hasMore: false }
-    return result
-  }
-
-  const changeMachineGroup = async (val: any) => {
-    const value = toStr(val)
-    const resetType = {
-      machineType: '', machineTypeId: '', machineCode: '',
-      requireMaintenance: false, requireCalibration: false, equipmentCategory: '',
-    }
-    if (!value) {
-      setFormData(prev => ({ ...prev, machineGroup: '', machineGroupId: '', ...resetType }))
-      setCachedMachineTypes([]); return
-    }
-    let groups = cachedMachineGroups
-    if (!groups.length) { const r = await fetchMachineGroup(''); groups = r.data }
-    const group = groups.find(g => g.value === value)
-    if (group) {
-      setFormData(prev => ({ ...prev, machineGroup: group.label, machineGroupId: group.value, ...resetType }))
-      setCachedMachineTypes([])
-      await fetchMachineTypeByGroup(group.value)
-    }
-  }
-
-  const changeMachineType = async (val: any) => {
-    const id = toStr(val)
-    const noFlags = { requireMaintenance: false, requireCalibration: false, equipmentCategory: '' }
-    if (!id) { setFormData(prev => ({ ...prev, machineType: '', machineTypeId: '', machineCode: '', ...noFlags })); return }
-    let types = cachedMachineTypes.filter(ty => ty.groupId === formData.machineGroupId)
-    if (!types.length) { const r = await fetchMachineTypeByGroup(formData.machineGroupId); types = r.data }
-    const found = types.find(ty => ty.value === id)
-    if (!found) { setFormData(prev => ({ ...prev, machineType: '', machineTypeId: '', ...noFlags })); return }
-
-    setFormData(prev => ({
-      ...prev,
-      machineType:        found.label,
-      machineTypeId:      id,
-      requireMaintenance: found.isMaintenance,
-      requireCalibration: found.isCalibration,
-      equipmentCategory:  found.equipmentCategory ?? '',
-    }))
-
-    // เปลี่ยน type แล้วไม่บังคับอีกต่อไป → ล้าง error ค้างของ step นั้น
-    setErrors(prev => {
-      const next = { ...prev }
-      if (!found.isMaintenance) MAINT_FIELDS.forEach(k => delete next[k])
-      if (!found.isCalibration) CAL_FIELDS.forEach(k => delete next[k])
-      return next
-    })
-
-    const notices = [
-      found.isMaintenance && tt('maintenance_required_for_type', 'ประเภทนี้ต้องกรอกข้อมูลบำรุงรักษา'),
-      found.isCalibration && tt('calibration_required_for_type', 'ประเภทนี้ต้องกรอกข้อมูลสอบเทียบ'),
-    ].filter(Boolean)
-    if (notices.length) toast.info(notices.join(' / '))
-  }
-
-  const fetchDepartments = async (keyword: string, index: number) => {
-    try {
-      const params: any = { index, size: 20 }; if (keyword.trim()) params.keyword = keyword.trim()
-      const r = await api.get<any>('/api/department/get/list', { params })
-      const mapped = (r.data || []).map((d: any) => ({ label: d.division ? `${d.department} - ${d.division}` : d.department, value: d.departmentCode, businessUnit: d.businessUnit || '' }))
-      cachedDepartments.current = mapped
-      return { data: mapped, hasMore: r.hasMore || false }
-    } catch { toast.error(t('data_fetch_failed')); return { data: [], hasMore: false } }
-  }
-
+  // รายชื่อทั้งหมด — ใช้หาชื่อหัวหน้า/ผู้จัดการจาก ID
   const fetchMembers = async (keyword: string, index: number) => {
-    const params: any = { index, size: 100 }; if (keyword.trim()) params.keyword = keyword.trim()
-    const r = await api.get<ListResponse<MemberListDTO>>('/api/user/get/list', { params })
-    return r.data.map((m: any) => ({ label: `${m.firstName} ${m.lastName}`, value: String(m.id || ''), fullName: `${m.firstName} ${m.lastName}` }))
-  }
-
-  // ─── Department change ─────────────────────────────────────────────────────
-  // ผู้รับผิดชอบกรองจาก 2 หลักแรกของรหัสแผนก เช่น 611 → member.department_id LIKE '61%'
-  const deptPrefix = (code: string) => (code ? code.trim().slice(0, 2) : '')
-
-  const extractDeptCode = (val: any): string => {
-    if (val && typeof val === 'object' && !Array.isArray(val)) return toStr(val.value ?? val.departmentCode)
-    return getDeptCode(val)
-  }
-
-  const handleDepartmentChange = (val: any) => {
-    const code = extractDeptCode(val)
-    if (errors.department) { const e = { ...errors }; delete e.department; setErrors(e) }
-
-    const clearPeople = {
-      responsible: '', responsibleName: '',
-      supervisor:  '', supervisorName:  '',
-      manager:     '', managerName:     '',
+    const params: Record<string, unknown> = { index, size: 100 }
+    if (keyword.trim()) params.keyword = keyword.trim()
+    const res = await api.get<ListResponse<MemberListDTO>>('/api/user/get/list', { params })
+    const all = res.data.map((m: any) => ({
+      label:    `${m.firstName} ${m.lastName}`,
+      value:    String(m.id || ''),
+      fullName: `${m.firstName} ${m.lastName}`,
+    }))
+    if (keyword.trim()) {
+      const kw = keyword.trim().toLowerCase()
+      return all.filter(m => m.label.toLowerCase().includes(kw))
     }
-
-    if (!code) {
-      setFormData(prev => ({ ...prev, department: '', businessUnit: '', ...clearPeople }))
-      return
-    }
-
-    const found = cachedDepartments.current.find(d => String(d.value) === code)
-    setFormData(prev => {
-      const prefixChanged = deptPrefix(code) !== deptPrefix(getDeptCode(prev.department))
-      return {
-        ...prev,
-        department:   code,
-        businessUnit: found?.businessUnit || prev.businessUnit,
-        // กลุ่มแผนก (2 หลักแรก) เปลี่ยน → ล้างผู้รับผิดชอบ/หัวหน้า/ผู้จัดการ
-        ...(prefixChanged ? clearPeople : {}),
-      }
-    })
+    return all
   }
 
-  // ─── ผู้รับผิดชอบ: เฉพาะสมาชิกที่ department_id ขึ้นต้นด้วย 2 หลักแรกของแผนกที่เลือก ─
+  // ผู้รับผิดชอบ — เฉพาะสมาชิกที่ department_id ขึ้นต้นด้วย 2 หลักแรกของแผนกเครื่อง
   const fetchResponsible = async (kw: string, idx: number) => {
-    const code = getDeptCode(formData.department)
-    if (!code) return { data: [], hasMore: false }
+    if (!deptCode) return { data: [], hasMore: false }
     try {
-      const params: any = { departmentCode: code, index: idx, size: 100 }
+      const params: Record<string, unknown> = { departmentCode: deptCode, index: idx, size: 100 }
       if (kw.trim()) params.keyword = kw.trim()
       const r = await api.get<any>('/api/user/get/by-department', { params })
       const d = (r?.data || []).map((m: any) => ({
@@ -1056,229 +1206,368 @@ function RouteComponent({ data }: any) {
       }))
       if (!kw) setCachedResponsible(d)
       return { data: d, hasMore: false }
-    } catch { toast.error(t('data_fetch_failed')); return { data: [], hasMore: false } }
+    } catch { return { data: [], hasMore: false } }
   }
   const fetchSupervisor = async (kw: string, idx: number) => {
-    try { const d = await fetchMembers(kw, idx); setCachedSupervisor(d); return { data: d, hasMore: false } }
+    try { const d = await fetchMembers(kw, idx); if (!kw) setCachedSupervisor(d); return { data: d, hasMore: false } }
     catch { return { data: [], hasMore: false } }
   }
   const fetchManager = async (kw: string, idx: number) => {
-    try { const d = await fetchMembers(kw, idx); setCachedManager(d); return { data: d, hasMore: false } }
+    try { const d = await fetchMembers(kw, idx); if (!kw) setCachedManager(d); return { data: d, hasMore: false } }
     catch { return { data: [], hasMore: false } }
   }
 
   const handleResponsibleChange = async (selected: any) => {
     const val = Array.isArray(selected) ? selected[0] : selected
-    if (!val) { setFormData(prev => ({ ...prev, responsible: '', responsibleName: '', supervisor: '', supervisorName: '', manager: '', managerName: '' })); return }
+    if (!val) {
+      setFormData(prev => ({
+        ...prev,
+        responsible: '', responsibleName: '',
+        supervisor: '', supervisorName: '',
+        manager: '', managerName: '',
+      }))
+      return
+    }
     const found = cachedResponsible.find(r => String(r.value) === String(val))
-    setFormData(prev => ({ ...prev, responsible: val, responsibleName: found?.fullName ?? prev.responsibleName, supervisor: '', supervisorName: '', manager: '', managerName: '' }))
+    setFormData(prev => ({
+      ...prev,
+      responsible: val, responsibleName: found?.fullName ?? prev.responsibleName,
+      supervisor: '', supervisorName: '',
+      manager: '', managerName: '',
+    }))
     try {
-      const res = await api.get<any>(`/api/user/${val}`)
+      const res    = await api.get<any>(`/api/user/${val}`)
       const member = res.data
-      const supId = member.supervisor ? String(member.supervisor) : ''
-      const mgrId = member.manager    ? String(member.manager)    : ''
+      const supId  = member.supervisor ? String(member.supervisor) : ''
+      const mgrId  = member.manager    ? String(member.manager)    : ''
       let supMembers = cachedSupervisor
       if (!supMembers.length) { const r = await fetchSupervisor('', 0); supMembers = r.data }
       let mgrMembers = cachedManager
       if (!mgrMembers.length) { const r = await fetchManager('', 0); mgrMembers = r.data }
       setFormData(prev => ({
         ...prev,
-        supervisor: supId, supervisorName: supMembers.find(m => String(m.value) === supId)?.fullName ?? '',
-        manager:    mgrId, managerName:    mgrMembers.find(m => String(m.value) === mgrId)?.fullName ?? '',
+        supervisor:     supId,
+        supervisorName: supMembers.find(m => String(m.value) === supId)?.fullName ?? '',
+        manager:        mgrId,
+        managerName:    mgrMembers.find(m => String(m.value) === mgrId)?.fullName ?? '',
       }))
     } catch {}
-    if (errors.responsible) { const e = { ...errors }; delete e.responsible; setErrors(e) }
+  }
+
+  // ─── Checklist table (shared) ──────────────────────────────────────────────
+
+  const renderChecklistTable = (
+    items:    ChecklistQuestion[],
+    loading:  boolean,
+    deleting: number[],
+    onDelete: (id: number) => void,
+    onAdd:    (q: QuestionOption) => void,
+  ) => (
+    <div className="space-y-4">
+      {loading ? (
+        <div className="text-sm text-muted-foreground py-8 text-center">{t('loading')}</div>
+      ) : items.length === 0 ? (
+        <div className="text-sm text-muted-foreground py-8 text-center border rounded-lg border-dashed">
+          {t('no_result')}
+        </div>
+      ) : (
+        <div className="rounded-md border overflow-hidden">
+          <table className="w-full text-sm">
+            <thead className="bg-muted/50 border-b">
+              <tr>
+                <th className="text-left px-4 py-3 font-medium">Detail</th>
+                <th className="text-left px-4 py-3 font-medium w-[22%]">Description</th>
+                <th className="text-left px-4 py-3 font-medium w-[14%]">Reset Time</th>
+                <th className="text-left px-4 py-3 font-medium w-[10%]">Type</th>
+                <th className="px-4 py-3 w-10" />
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {items.map(item => (
+                <tr key={item.id} className="hover:bg-muted/30 transition-colors">
+                  <td className="px-4 py-3 font-medium">
+                    <span className="line-clamp-2">{item.detail}</span>
+                  </td>
+                  <td className="px-4 py-3 text-muted-foreground">
+                    <span className="line-clamp-2">{item.description || '-'}</span>
+                  </td>
+                  <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
+                    {item.resetTime || '-'}
+                  </td>
+                  <td className="px-4 py-3">
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                      item.isChoice ? 'bg-blue-50 text-blue-600' : 'bg-gray-100 text-gray-500'
+                    }`}>
+                      {item.isChoice ? 'Choice' : 'Text'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3">
+                    <button
+                      type="button"
+                      disabled={deleting.includes(item.id)}
+                      onClick={() => onDelete(item.id)}
+                      className="p-1 rounded hover:bg-red-50 hover:text-red-500 text-muted-foreground transition disabled:opacity-40"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="flex items-center gap-3 pt-1">
+        <QuestionPicker onAdd={onAdd} existingQuestionIds={items.map(c => c.questionId)} />
+        <p className="text-xs text-muted-foreground">
+          {items.length} question{items.length !== 1 ? 's' : ''}
+        </p>
+      </div>
+    </div>
+  )
+
+  // ─── Maintenance round (รอบที่ทำเสร็จแล้วแก้ไม่ได้) ─────────────────────────
+
+  const renderMaintRound = (round: 1 | 2 | 3 | 4) => {
+    const key      = `maintenance${round}` as const
+    const existing = maintRounds[round]
+    if (existing?.actualDate) {
+      return (
+        <ReadOnlyField
+          label={`${t(`round_${round}`)} — ${tt('completed', 'ทำแล้ว')} ${existing.actualDate}`}
+          value={formData[key]}
+        />
+      )
+    }
+    return (
+      <DatePickerField id={key} label={t(`round_${round}`)} value={formData[key]} onChange={d => setField(key, d)} />
+    )
   }
 
   // ─── Step content ──────────────────────────────────────────────────────────
 
   const renderStepContent = () => {
-    if (isLoadingRefData) return (
-      <div className="px-2 pt-2">
-        <div className="text-center py-12 text-muted-foreground">{t('loading')}</div>
-      </div>
-    )
+    if (isLoading)
+      return (
+        <div className="flex items-center justify-center h-64">
+          <p className="text-muted-foreground">{t('loading')}</p>
+        </div>
+      )
 
     switch (currentStep) {
-      case 'general': return (
-        <div className="px-2 pt-2 space-y-4">
-          {refId && (
-            <div className="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4 mb-4">
-              <p className="text-sm text-blue-700 dark:text-blue-200">
-                <InfoIcon className="inline mr-2" />
-                {t('creating_from_register').replace('{id}', String(refId))}
-              </p>
-            </div>
-          )}
-          <TextField id="name" label={t('name')} value={formData.name}
-            onChange={v => handleInputChange('name', v)} error={errors.name} required />
-          <SingleSelectField id="isNew" label={t('is_new')}
-            value={formData.isNew ? [formData.isNew] : []}
-            onChange={v => handleInputChange('isNew', v[0] || '')}
-            options={isNewOptions} error={errors.isNew} required />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <TextField id="machineCode" label={t('machine_code')} value={buildMachineCode()} onChange={() => {}} placeholder={t('auto_generated')} error={errors.machineCode} />
-            <TextField id="serialNumber" label={t('serial_number')} value={formData.serialNumber} onChange={v => handleInputChange('serialNumber', v)} />
-            <TextField id="brand" label={t('brand')} value={formData.brand} onChange={v => handleInputChange('brand', v)} />
-            <TextField id="model" label={t('model')} value={formData.model} onChange={v => handleInputChange('model', v)} />
-            <ServerSingleSelect key={`mg-${formData.machineGroupId || 'e'}`} id="machineGroup" title="group" label={t('machine_group')}
-              placeholder={t('select_machine_group')} value={formData.machineGroupId}
-              onChange={changeMachineGroup} fetchOptions={fetchMachineGroup} error={errors.machineGroup} required />
-            {formData.machineGroupId ? (
-              <ServerSingleSelect key={`mt-${formData.machineGroupId}-${formData.machineTypeId || 'e'}`} id="machineType" title="type" label={t('machine_type')}
-                placeholder={t('select_machine_type')} value={formData.machineTypeId}
-                onChange={changeMachineType} fetchOptions={fetchMachineType} error={errors.machineType} required />
-            ) : (
-              <div className="flex flex-col gap-2">
-                <label className="text-sm text-gray-700">{t('machine_type')} <span className="text-red-500">*</span></label>
-                <div className="p-3 bg-gray-50 border border-gray-300 rounded-lg text-gray-500 text-sm">{t('please_select_machine_group')}</div>
-              </div>
-            )}
-            {formData.machineTypeId && (
-              <ReadOnlyField label={tt('equipment_category', 'หมวดอุปกรณ์')} value={formData.equipmentCategory} />
-            )}
-            {formData.machineTypeId && (formData.requireMaintenance || formData.requireCalibration) && (
-              <div className="md:col-span-2">
-                <RequiredBanner text={[
-                  formData.requireMaintenance && tt('maintenance_required_for_type', 'ประเภทนี้ต้องกรอกข้อมูลบำรุงรักษา'),
-                  formData.requireCalibration && tt('calibration_required_for_type', 'ประเภทนี้ต้องกรอกข้อมูลสอบเทียบ'),
-                ].filter(Boolean).join(' / ')} />
-              </div>
-            )}
-            <ServerSingleSelect id="department-select" title="department" label={t('select_department')} placeholder={t('select_department')} value={formData.department}
-              onChange={handleDepartmentChange}
-              fetchOptions={fetchDepartments} error={errors.department} required />
-            {getDeptCode(formData.department) ? (
+      case 'general':
+        return (
+          <div className="px-2 pt-2 space-y-4">
+            <ReadOnlyField label={t('name')} value={formData.name} />
+            <SingleSelectField
+              key={`isNew-${formData.isNew || 'empty'}`}
+              id="isNew"
+              label={t('is_new')}
+              value={formData.isNew ? [formData.isNew] : []}
+              onChange={v => setField('isNew', v[0] || '')}
+              options={isNewOptions}
+              error={errors.isNew}
+              required
+            />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <ReadOnlyField label={t('machine_code')}  value={formData.machineCode} />
+              <TextField id="machineNumber" label={tt('machine_number', 'หมายเลขเครื่อง')}
+                value={formData.machineNumber} onChange={v => setField('machineNumber', v)} />
+              <ReadOnlyField label={t('serial_number')} value={formData.serialNumber} />
+              <ReadOnlyField label={t('brand')}         value={formData.brand} />
+              <ReadOnlyField label={t('model')}         value={formData.model} />
+              <ReadOnlyField label={t('machine_group')} value={formData.machineGroup} />
+              <ReadOnlyField label={t('machine_type')}  value={formData.machineType} />
+              <ReadOnlyField label={t('department')}    value={formData.department} />
               <ServerSingleSelect
-                key={`resp-${deptPrefix(getDeptCode(formData.department))}-${formData.responsible || 'e'}`}
-                id="responsible" title="responsible" label={t('responsible')}
-                placeholder={t('select_responsible')} value={formData.responsible}
+                key={`resp-${deptCode.slice(0, 2)}-${formData.responsible || 'e'}`}
+                id="responsible"
+                title={t('responsible')}
+                label={t('responsible')}
+                placeholder={t('select_responsible')}
+                value={formData.responsible}
                 initialLabel={formData.responsibleName}
                 onChange={handleResponsibleChange}
-                fetchOptions={fetchResponsible} error={errors.responsible} required />
-            ) : (
-              <div className="flex flex-col gap-2">
-                <label className="text-sm font-medium">{t('responsible')} <span className="text-red-500">*</span></label>
-                <div className="p-3 bg-muted/40 border border-border rounded-lg text-muted-foreground text-sm">
-                  {t('please_select_department_first')}
-                </div>
-                {errors.responsible && <p className="text-sm text-destructive">{errors.responsible}</p>}
+                fetchOptions={fetchResponsible}
+                error={errors.responsible}
+                required
+              />
+              <ReadOnlyField label={t('supervisor')} value={formData.supervisorName} />
+              <ReadOnlyField label={t('manager')}    value={formData.managerName} />
+            </div>
+
+            <SingleSelectField
+              key={`status-${formData.machineStatus || 'empty'}`}
+              id="machineStatus"
+              label={t('machine_status')}
+              value={formData.machineStatus ? [formData.machineStatus] : []}
+              onChange={v => setField('machineStatus', v[0] || '')}
+              options={machineStatusOptions}
+              error={errors.machineStatus}
+              required
+            />
+
+            {isNonActiveStatus(formData.machineStatus) && (
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium">{t('reason_cancel')}</label>
+                <input
+                  type="text"
+                  value={formData.reasonCancel}
+                  onChange={e => setField('reasonCancel', e.target.value)}
+                  placeholder={t('reason_cancel_placeholder')}
+                  className="w-full border border-border rounded-lg px-3 py-2.5 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
               </div>
             )}
-            <ReadOnlyField label={t('supervisor')} value={formData.supervisorName} />
-            <ReadOnlyField label={t('manager')}    value={formData.managerName} />
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <SingleSelectField id="machineStatus" label={t('machine_status')} value={[formData.machineStatus]}
-              onChange={v => handleInputChange('machineStatus', v[0] || '')}
-              options={machineStatusOptions} error={errors.machineStatus} required />
-            <SingleSelectField id="resetPeriod" label={t('reset_period')} value={[formData.resetPeriod]}
-              onChange={v => handleInputChange('resetPeriod', v[0] || '')}
-              options={resetPeriodOptions} error={errors.resetPeriod} required />
-            <TextField id="certificatePeriod" label={t('certificate_period')} value={formData.certificatePeriod} onChange={v => handleInputChange('certificatePeriod', v)} />
-            {refId && <TextField id="registerDate" label={t('register_date')} value={formData.registerDate} onChange={() => {}} />}
-          </div>
-          {!refId && (
+
             <div className="space-y-1.5">
               <label className="text-sm font-medium">{t('note')}</label>
               <textarea
                 value={formData.note}
-                onChange={e => handleInputChange('note', e.target.value)}
+                onChange={e => setField('note', e.target.value)}
                 rows={3}
                 placeholder={t('note')}
                 className="w-full border border-border rounded-lg px-3 py-2.5 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
               />
             </div>
-          )}
-          <div className="border rounded-lg p-4 space-y-4 bg-muted/30">
-            <p className="text-sm font-semibold">{t('warranty')}</p>
-            <SingleSelectField id="hasWarranty" label={t('has_warranty')} value={[formData.hasWarranty]}
-              onChange={v => handleWarrantyToggle(v[0] || '')} options={yesNoOptions} error={errors.hasWarranty} />
-            {formData.hasWarranty === 'YES' && (
-              <>
-                <TextField id="warrantyNote" label={t('warranty_note')} value={formData.warrantyNote}
-                  onChange={v => handleInputChange('warrantyNote', v)} error={errors.warrantyNote} required />
-                <DatePickerField id="warrantyExpireDate" label={t('warranty_expire_date')} value={formData.warrantyExpireDate} onChange={d => handleInputChange('warrantyExpireDate', d)} />
-                <FileUploadField id="warranty-docs" label={t('warranty_documents')} maxFiles={10} value={[]} uploadedFiles={[]}
-                  onChange={handleWarrantyChange} onDownloadFile={handleDownloadFile} onDeleteUploadedFile={handleDeleteWarranty}
-                  onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })} />
-                {activeFiles(warrantyFiles).length > 0 && <FilePreviewGrid files={warrantyFiles} onDelete={handleDeleteWarranty} />}
-              </>
+
+            {/* ── Warranty ── */}
+            <div className="rounded-lg border p-4 space-y-4">
+              <SingleSelectField
+                key={`warranty-${formData.hasWarranty || 'empty'}`}
+                id="hasWarranty"
+                label={tt('warranty', 'การรับประกัน')}
+                value={formData.hasWarranty ? [formData.hasWarranty] : []}
+                onChange={v => setField('hasWarranty', v[0] || '')}
+                options={yesNoOptions}
+              />
+              {formData.hasWarranty === 'YES' && (
+                <>
+                  <DatePickerField id="warrantyExpireDate" label={tt('warranty_expire_date', 'วันหมดประกัน')}
+                    value={formData.warrantyExpireDate} onChange={d => setField('warrantyExpireDate', d)} />
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium">{tt('warranty_note', 'รายละเอียดประกัน')}</label>
+                    <textarea
+                      value={formData.warrantyNote}
+                      onChange={e => setField('warrantyNote', e.target.value)}
+                      rows={2}
+                      className="w-full border border-border rounded-lg px-3 py-2.5 bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                    />
+                  </div>
+                  <FileUploadField
+                    id="warranty-files"
+                    label={tt('attachments', 'ไฟล์แนบ')}
+                    maxFiles={10}
+                    value={[]}
+                    uploadedFiles={[]}
+                    onChange={handleWarrantyFilesChange}
+                    onDownloadFile={handleDownloadFile}
+                    onDeleteUploadedFile={handleDeleteWarranty}
+                    onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })}
+                  />
+                  {activeFiles(warrantyFiles).length > 0 && (
+                    <FilePreviewGrid files={warrantyFiles} onDelete={handleDeleteWarranty} />
+                  )}
+                </>
+              )}
+              {formData.hasWarranty === 'NO' && activeFiles(warrantyFiles).length > 0 && (
+                <p className="text-xs text-amber-600">
+                  {tt('warranty_files_will_be_removed', 'เมื่อบันทึก ไฟล์ประกันเดิมจะถูกลบ')}
+                </p>
+              )}
+            </div>
+
+            {/* ── Images upload + preview ── */}
+            <FileUploadField
+              id="machine-images"
+              label={t('images')}
+              maxFiles={10}
+              value={[]}
+              uploadedFiles={[]}
+              onChange={handleImagesChange}
+              onDownloadFile={handleDownloadFile}
+              onDeleteUploadedFile={handleDeleteImage}
+              onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })}
+            />
+            {activeFiles(imageFiles).length > 0 && (
+              <FilePreviewGrid files={imageFiles} onDelete={handleDeleteImage} />
+            )}
+
+            {/* ── Work instructions upload + preview ── */}
+            <FileUploadField
+              id="machine-instructions"
+              label={t('work_instructions')}
+              maxFiles={10}
+              value={[]}
+              uploadedFiles={[]}
+              onChange={handleInstructionsChange}
+              onDownloadFile={handleDownloadFile}
+              onDeleteUploadedFile={handleDeleteInstruction}
+              onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })}
+            />
+            {activeFiles(instrFiles).length > 0 && (
+              <FilePreviewGrid files={instrFiles} onDelete={handleDeleteInstruction} />
             )}
           </div>
-          <FileUploadField id="machine-images" label={t('images')} maxFiles={10} value={[]} uploadedFiles={[]}
-            onChange={handleImagesChange} onDownloadFile={handleDownloadFile} onDeleteUploadedFile={handleDeleteImage}
-            onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })} />
-          {activeFiles(imageFiles).length > 0 && <FilePreviewGrid files={imageFiles} onDelete={handleDeleteImage} />}
-          <FileUploadField id="machine-instructions" label={t('work_instructions')} maxFiles={10} value={[]} uploadedFiles={[]}
-            onChange={handleInstructionsChange} onDownloadFile={handleDownloadFile} onDeleteUploadedFile={handleDeleteInstr}
-            onFileReject={(f, m) => toast.error(m, { description: `"${f.name}" ${t('could_not_be_uploaded')}` })} />
-          {activeFiles(instrFiles).length > 0 && <FilePreviewGrid files={instrFiles} onDelete={handleDeleteInstr} />}
-        </div>
-      )
+        )
 
-      case 'maintenance': return (
-        <div className="px-2 pt-2 space-y-4">
-          {formData.requireMaintenance && (
-            <RequiredBanner text={tt('maintenance_required_banner', 'ประเภทเครื่องจักรนี้ต้องกำหนดรอบและวันที่บำรุงรักษาก่อนบันทึก')} />
-          )}
-          <SingleSelectField id="maintenancePeriod" label={t('maintenance_period')} value={[formData.maintenancePeriod]}
-            onChange={v => handleInputChange('maintenancePeriod', v[0] || '')} options={maintenanceOptions}
-            error={errors.maintenancePeriod} required={formData.requireMaintenance} />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-            <div>
-              <DatePickerField id="maintenance1" label={t('round_1')} value={formData.maintenance1} onChange={d => handleInputChange('maintenance1', d)} />
-              <FieldError name="maintenance1" />
-            </div>
-            <div>
-              <DatePickerField id="maintenance2" label={t('round_2')} value={formData.maintenance2} onChange={d => handleInputChange('maintenance2', d)} />
-              <FieldError name="maintenance2" />
-            </div>
+      case 'checklist':
+        return (
+          <div className="px-2 pt-2">
+            {renderChecklistTable(
+              checklists, checklistLoading, deletingIds,
+              handleDeleteChecklist, handleAddQuestion,
+            )}
           </div>
-          {formData.maintenancePeriod === '3 MONTH' && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-              <div>
-                <DatePickerField id="maintenance3" label={t('round_3')} value={formData.maintenance3} onChange={d => handleInputChange('maintenance3', d)} />
-                <FieldError name="maintenance3" />
-              </div>
-              <div>
-                <DatePickerField id="maintenance4" label={t('round_4')} value={formData.maintenance4} onChange={d => handleInputChange('maintenance4', d)} />
-                <FieldError name="maintenance4" />
-              </div>
-            </div>
-          )}
-        </div>
-      )
+        )
 
-      case 'calibration': return (
-        <div className="px-2 pt-2 space-y-4">
-          {formData.requireCalibration && (
-            <RequiredBanner text={tt('calibration_required_banner', 'ประเภทเครื่องจักรนี้ต้องระบุวันครบกำหนดสอบเทียบก่อนบันทึก')} />
-          )}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <DatePickerField id="calibrationDueDate" label={t('calibration_due_date')} value={formData.calibrationDueDate} onChange={d => handleInputChange('calibrationDueDate', d)} />
-              <FieldError name="calibrationDueDate" />
+      case 'maintenance':
+        return (
+          <div className="px-2 pt-2 space-y-4">
+            <SingleSelectField
+              id="maintenancePeriod"
+              label={t('maintenance_period')}
+              value={[formData.maintenancePeriod]}
+              onChange={v => setField('maintenancePeriod', v[0] || '')}
+              options={maintenanceOptions}
+            />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {renderMaintRound(1)}
+              {renderMaintRound(2)}
             </div>
-            <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => handleInputChange('calibrationStartDate', d)} />
-            <DatePickerField id="certificateDate" label={t('certificate_date')} value={formData.certificateDate} onChange={d => handleInputChange('certificateDate', d)} />
-            <SingleSelectField id="result" label={tt('result', 'ผลการสอบเทียบ')} value={formData.result ? [formData.result] : []}
-              onChange={v => handleInputChange('result', v[0] || '')} options={resultOptions} />
-            <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => handleInputChange('calibrationBy', v)} />
-            <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => handleInputChange('measurementRange', v)} />
-            <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => handleInputChange('minCapacity', v)} />
-            <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => handleInputChange('maxCapacity', v)} />
-            <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => handleInputChange('resolution', v)} />
-            <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => handleInputChange('maxRepeatability', v)} />
-            <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => handleInputChange('mpe', v)} />
-            <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => handleInputChange('internalMpe', v)} />
-            <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => handleInputChange('mpeRefer', v)} />
-            <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => handleInputChange('referStandard', v)} />
-            <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => handleInputChange('correctionFactor', v)} />
-            <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => handleInputChange('calibrationRemark', v)} />
+            {formData.maintenancePeriod === '3 MONTH' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {renderMaintRound(3)}
+                {renderMaintRound(4)}
+              </div>
+            )}
+            <hr className="border-t pt-2" />
+            {renderChecklistTable(
+              maintChecklists, maintChecklistLoading, maintDeletingIds,
+              handleDeleteMaintChecklist, handleAddMaintQuestion,
+            )}
           </div>
-        </div>
-      )
+        )
+
+      case 'calibration':
+        return (
+          <div className="px-2 pt-2 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <TextField id="certificatePeriod" label={tt('certificate_period', 'รอบสอบเทียบ')}
+                value={formData.certificatePeriod} onChange={v => setField('certificatePeriod', v)} />
+            </div>
+            <hr className="border-t" />
+            <CalibrationFields
+              value={calibration}
+              onChange={patchCalibration}
+              errors={calErrors}
+              t={t}
+              required={requireCalibration}
+              dueDateLocked={calDueDateLocked}
+              onUploadingChange={setCalUploading}
+            />
+          </div>
+        )
 
       default: return null
     }
@@ -1286,14 +1575,19 @@ function RouteComponent({ data }: any) {
 
   return (
     <FormLayout
-      backLink={refId ? '/checklist/register' : '/checklist/machine'}
-      title={refId ? t('add_machine_from_register') : t('add_new_machine')}
-      subtitle={refId ? t('creating_machine_linked').replace('{id}', String(refId)) : t('create_new_machine_record')}
-      onSubmit={handleSubmit} steps={formSteps} currentStep={currentStep}
-      onStepChange={setCurrentStep} getStepStatus={getStepStatus}
-      isSubmitting={isSubmitting} isFormValid={isFormValid()}
-      submitText={data ? t('update') : t('submit')}
-      cancelLink={refId ? '/checklist/register' : '/checklist/machine'}>
+      backLink="/checklist/machine"
+      title={t('edit_machine')}
+      subtitle={`${t('edit_machine')}: ${formData.name || formData.machineCode}`}
+      onSubmit={handleSubmit}
+      steps={formSteps}
+      currentStep={currentStep}
+      onStepChange={setCurrentStep}
+      getStepStatus={getStepStatus}
+      isSubmitting={isSubmitting}
+      isFormValid={isFormValid()}
+      submitText={t('update')}
+      cancelLink="/checklist/machine"
+    >
       {renderStepContent()}
     </FormLayout>
   )

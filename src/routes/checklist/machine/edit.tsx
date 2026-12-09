@@ -13,6 +13,10 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Check, ChevronLeft, ChevronRight, Download, FileText, Plus, Search, X } from 'lucide-react'
 import { useAuth } from '@/core/contexts/auth-context'
+import {
+  CalibrationFields, calibrationFromApi, calibrationToDTO,
+  emptyCalibration, validateCalibration, type CalibrationInput,
+} from '@/components/form/CalibrationFields'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -593,10 +597,6 @@ function MachineEdit() {
   // ถ้ายังไม่มี key แปลภาษา ให้ใช้ข้อความสำรอง
   const tt = (key: string, fallback: string) => { const v = t(key); return v && v !== key ? v : fallback }
 
-  const resultOptions = [
-    { value: 'PASS', label: t('status_pass')     },
-    { value: 'FAIL', label: t('status_not_pass') },
-  ]
   const isNewOptions = [
     { value: 'YES', label: t('is_new_yes') },
     { value: 'NO',  label: t('is_new_no')  },
@@ -627,6 +627,14 @@ function MachineEdit() {
   const [maintDeletingIds,      setMaintDeletingIds]      = useState<number[]>([])
 
   const [calibrationId, setCalibrationId] = useState<number | null>(null)
+  // ── calibration — ช่องกรอกชุดเดียวกับหน้า calibration/edit (CalibrationFields) ──
+  const [calibration,  setCalibration]  = useState<CalibrationInput>(emptyCalibration)
+  const [calErrors,    setCalErrors]    = useState<Record<string, string>>({})
+  const [calUploading, setCalUploading] = useState(false)
+  const patchCalibration = (patch: Partial<CalibrationInput>) => {
+    setCalibration(prev => ({ ...prev, ...patch }))
+    setCalErrors({})
+  }
   const [maintRounds,   setMaintRounds]   = useState<Record<number, MaintRoundInfo>>({})
 
   const [imageFiles,    setImageFiles]    = useState<FileEntry[]>([])
@@ -654,12 +662,7 @@ function MachineEdit() {
     machineGroup: '', machineGroupId: '', machineType: '', machineTypeId: '',
     department: '', maintenancePeriod: '',
     maintenance1: '', maintenance2: '', maintenance3: '', maintenance4: '',
-    // ── calibration (ตรงกับ calibration_record) ──
     certificatePeriod: '',
-    calibrationDueDate: '', calibrationStartDate: '', certificateDate: '',
-    calibrationBy: '', result: '', mpe: '', internalMpe: '', maxRepeatability: '',
-    resolution: '', minCapacity: '', maxCapacity: '', mpeRefer: '', referStandard: '',
-    correctionFactor: '', measurementRange: '', calibrationRemark: '',
     // ── people ──
     responsible: '', responsibleName: '',
     supervisor:  '', supervisorName:  '',
@@ -714,6 +717,7 @@ function MachineEdit() {
       const calList: any[] = Array.isArray(machineData.calibrationRecords) ? machineData.calibrationRecords : []
       const cal: any = calList.find(c => !c.isCanceled) ?? {}
       setCalibrationId(cal?.id ?? null)
+      setCalibration(calibrationFromApi(cal?.id ? cal : null))
 
       setFormData({
         name:              machineData.machineName           ?? '',
@@ -733,22 +737,6 @@ function MachineEdit() {
         maintenance3:      toDateString(maintenanceData.maintenance3),
         maintenance4:      toDateString(maintenanceData.maintenance4),
         certificatePeriod:    machineData.certificatePeriod  ?? '',
-        calibrationDueDate:   toDateString(cal.dueDate),
-        calibrationStartDate: toDateString(cal.startDate),
-        certificateDate:      toDateString(cal.certificateDate),
-        calibrationBy:        cal.calibrationBy              ?? '',
-        result:               cal.result                     ?? '',
-        mpe:                  cal.mpe                        ?? '',
-        internalMpe:          cal.internalMpe                ?? '',
-        maxRepeatability:     cal.maxRepeatability           ?? '',
-        resolution:           cal.resolution                 ?? '',
-        minCapacity:          cal.minCapacity                ?? '',
-        maxCapacity:          cal.maxCapacity                ?? '',
-        mpeRefer:             cal.mpeRefer                   ?? '',
-        referStandard:        cal.referStandard              ?? '',
-        correctionFactor:     cal.correctionFactor           ?? '',
-        measurementRange:     cal.measurementRange           ?? '',
-        calibrationRemark:    cal.remark                     ?? '',
         responsible:      String(machineData.responsiblePersonId ?? ''),
         responsibleName:  machineData.responsiblePersonName  ?? '',
         supervisor:       String(machineData.supervisorId    ?? ''),
@@ -998,11 +986,21 @@ function MachineEdit() {
     return Object.keys(e).length === 0
   }
 
+  /** is_calibration มาจาก machine_type (MachineService.getById) */
+  const requireCalibration = machineData?.isCalibration === true
+  /** แก้ due date ของ record ที่มีอยู่ได้เฉพาะ ADMIN (เหมือนหน้า calibration/edit) */
+  const calDueDateLocked   = !!calibrationId && role !== 'ADMIN'
+
   const isFormValid   = () => !!formData.machineStatus && !!formData.isNew
   const getStepStatus = (stepId: string): 'complete' | 'error' | 'incomplete' | 'empty' => {
     if (stepId === 'general') {
       if (errors.machineStatus || errors.isNew) return 'error'
       return isFormValid() ? 'complete' : 'incomplete'
+    }
+    if (stepId === 'calibration') {
+      if (Object.keys(calErrors).length) return 'error'
+      if (!requireCalibration && !calibration.dueDate) return 'empty'
+      return Object.keys(validateCalibration(calibration, requireCalibration)).length ? 'incomplete' : 'complete'
     }
     return 'empty'
   }
@@ -1052,26 +1050,11 @@ function MachineEdit() {
     }
 
     // ชื่อ field ตรงกับ CalibrationDTO / calibration_record
-    // หมายเหตุ: backend ใช้ COALESCE → ค่าว่าง (null) = คงค่าเดิม
-    const calibrationDTO = formData.calibrationDueDate ? {
+    // clearEmpty=true: ช่องข้อความที่ลบให้ว่างส่ง '' → backend (COALESCE) ล้างค่าได้
+    const calibrationDTO = calibration.dueDate ? {
       ...(calibrationId ? { id: calibrationId } : {}),
-      machineName:      formData.name,
-      dueDate:          toISOPreservingDate(formData.calibrationDueDate),
-      startDate:        toISOPreservingDate(formData.calibrationStartDate),
-      certificateDate:  toISOPreservingDate(formData.certificateDate),
-      calibrationBy:    formData.calibrationBy     || null,
-      result:           formData.result            || null,
-      mpe:              formData.mpe               || null,
-      internalMpe:      formData.internalMpe       || null,
-      maxRepeatability: formData.maxRepeatability  || null,
-      resolution:       formData.resolution        || null,
-      minCapacity:      formData.minCapacity       || null,
-      maxCapacity:      formData.maxCapacity       || null,
-      mpeRefer:         formData.mpeRefer          || null,
-      referStandard:    formData.referStandard     || null,
-      correctionFactor: formData.correctionFactor  || null,
-      measurementRange: formData.measurementRange  || null,
-      remark:           formData.calibrationRemark || null,
+      machineName: formData.name,
+      ...calibrationToDTO(calibration, true),
     } : null
 
     const hasWarranty = formData.hasWarranty === 'YES'
@@ -1129,6 +1112,14 @@ function MachineEdit() {
       toast.error(t('fill_required_fields'))
       return
     }
+    const calErr = validateCalibration(calibration, requireCalibration)
+    setCalErrors(calErr)
+    if (Object.keys(calErr).length) {
+      setCurrentStep('calibration')
+      toast.error(t('fill_required_fields'))
+      return
+    }
+    if (calUploading) { setCurrentStep('calibration'); toast.warning(t('uploading')); return }
     setIsSubmitting(true)
     try {
       const imagesToDelete = imageFiles.filter(f => f._markedForDelete)
@@ -1566,34 +1557,15 @@ function MachineEdit() {
                 value={formData.certificatePeriod} onChange={v => setField('certificatePeriod', v)} />
             </div>
             <hr className="border-t" />
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <DatePickerField id="calibrationDueDate"   label={t('calibration_due_date')}               value={formData.calibrationDueDate}   onChange={d => setField('calibrationDueDate', d)} />
-              <DatePickerField id="calibrationStartDate" label={tt('start_date', 'วันที่เริ่มสอบเทียบ')} value={formData.calibrationStartDate} onChange={d => setField('calibrationStartDate', d)} />
-              <DatePickerField id="certificateDate"      label={t('certificate_date')}                   value={formData.certificateDate}      onChange={d => setField('certificateDate', d)} />
-              <SingleSelectField
-                key={`result-${formData.result || 'empty'}`}
-                id="result"
-                label={tt('result', 'ผลการสอบเทียบ')}
-                value={formData.result ? [formData.result] : []}
-                onChange={v => setField('result', v[0] || '')}
-                options={resultOptions}
-              />
-              <TextField id="calibrationBy"    label={tt('calibration_by', 'ผู้สอบเทียบ')}          value={formData.calibrationBy}    onChange={v => setField('calibrationBy', v)} />
-              <TextField id="measurementRange" label={tt('measurement_range', 'ช่วงการวัด')}       value={formData.measurementRange} onChange={v => setField('measurementRange', v)} />
-              <TextField id="minCapacity"      label={tt('min_capacity', 'พิกัดต่ำสุด')}            value={formData.minCapacity}      onChange={v => setField('minCapacity', v)} />
-              <TextField id="maxCapacity"      label={tt('max_capacity', 'พิกัดสูงสุด')}            value={formData.maxCapacity}      onChange={v => setField('maxCapacity', v)} />
-              <TextField id="resolution"       label={tt('resolution', 'ความละเอียด')}              value={formData.resolution}       onChange={v => setField('resolution', v)} />
-              <TextField id="maxRepeatability" label={tt('max_repeatability', 'Max Repeatability')} value={formData.maxRepeatability} onChange={v => setField('maxRepeatability', v)} />
-              <TextField id="mpe"              label={tt('mpe', 'MPE')}                             value={formData.mpe}              onChange={v => setField('mpe', v)} />
-              <TextField id="internalMpe"      label={tt('internal_mpe', 'Internal MPE')}           value={formData.internalMpe}      onChange={v => setField('internalMpe', v)} />
-              <TextField id="mpeRefer"         label={tt('mpe_refer', 'MPE อ้างอิง')}               value={formData.mpeRefer}         onChange={v => setField('mpeRefer', v)} />
-              <TextField id="referStandard"    label={tt('refer_standard', 'มาตรฐานอ้างอิง')}       value={formData.referStandard}    onChange={v => setField('referStandard', v)} />
-              <TextField id="correctionFactor" label={tt('correction_factor', 'Correction Factor')} value={formData.correctionFactor} onChange={v => setField('correctionFactor', v)} />
-              <TextField id="calibrationRemark" label={tt('remark', 'หมายเหตุ')}                    value={formData.calibrationRemark} onChange={v => setField('calibrationRemark', v)} />
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {tt('calibration_blank_keeps_value', 'ช่องที่เว้นว่างจะคงค่าเดิมในฐานข้อมูล')}
-            </p>
+            <CalibrationFields
+              value={calibration}
+              onChange={patchCalibration}
+              errors={calErrors}
+              t={t}
+              required={requireCalibration}
+              dueDateLocked={calDueDateLocked}
+              onUploadingChange={setCalUploading}
+            />
           </div>
         )
 
