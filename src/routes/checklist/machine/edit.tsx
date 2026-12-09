@@ -17,6 +17,7 @@ import {
   CalibrationFields, calibrationFromApi, calibrationToDTO,
   emptyCalibration, validateCalibration, type CalibrationInput,
 } from '@/module/checklist/calibration/calibration-fields'
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface FileUploadResponse {
@@ -117,9 +118,10 @@ export const Route = createFileRoute('/checklist/machine/edit')({
 }),
   loaderDeps: ({ search: { id } }) => ({ id }),
   loader: async ({ deps: { id } }) => {
+    if (!id) return { machineData: null }
     try {
-      const response = await api.get(`/api/machine/${id}`)
-      return { machineData: response.data }
+      const response: any = await api.get(`/api/machine/${id}`)
+      return { machineData: response?.success === false ? null : response?.data ?? null }
     } catch (error) {
       console.error('Error loading machine:', error)
       throw error
@@ -680,7 +682,8 @@ function MachineEdit() {
   }, [])
 
   useEffect(() => {
-    if (!machineData) return
+    // ไม่มีข้อมูลเครื่อง (ไม่มี id / ไม่พบ) → เลิกโหลด แล้วแสดงข้อความแทนการค้าง "กำลังโหลด..."
+    if (!machineData) { setIsLoading(false); return }
     setIsLoading(true)
     try {
       setImageFiles(parseFiles(machineData.image))
@@ -1346,6 +1349,16 @@ function MachineEdit() {
   // ─── Step content ──────────────────────────────────────────────────────────
 
   const renderStepContent = () => {
+    if (!isLoading && !machineData)
+      return (
+        <div className="flex flex-col items-center justify-center h-64 gap-3">
+          <p className="text-muted-foreground">{tt('machine_not_found', 'ไม่พบข้อมูลเครื่องจักร')}</p>
+          <button type="button" onClick={() => navigate({ to: '/checklist/machine' })}
+            className="text-sm px-3 py-1.5 rounded-md border hover:bg-muted">
+            {t('back_to_list')}
+          </button>
+        </div>
+      )
     if (isLoading)
       return (
         <div className="flex items-center justify-center h-64">
