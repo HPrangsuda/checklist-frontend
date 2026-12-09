@@ -536,5 +536,6 @@
   "review_mark_reviewed": "Mark as reviewed",
   "review_marked": "Marked as reviewed",
   "review_mark_failed": "Could not save the review",
-  "review_file_load_failed": "Failed to load the file"
+  "review_file_load_failed": "Failed to load the file",
+  "not_due_yet": "Not due yet"
 }

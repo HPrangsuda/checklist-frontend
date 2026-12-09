@@ -532,5 +532,6 @@
   "review_mark_reviewed": "ตรวจสอบแล้ว",
   "review_marked": "บันทึกการตรวจสอบแล้ว",
   "review_mark_failed": "บันทึกการตรวจสอบไม่สำเร็จ",
-  "review_file_load_failed": "โหลดไฟล์ไม่สำเร็จ"
+  "review_file_load_failed": "โหลดไฟล์ไม่สำเร็จ",
+  "not_due_yet": "ยังไม่ครบกำหนด"
 }
