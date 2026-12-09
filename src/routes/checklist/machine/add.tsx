@@ -16,7 +16,7 @@ import { useAuth } from '@/core/contexts/auth-context'
 import {
   CalibrationFields, calibrationFromApi, calibrationToDTO,
   emptyCalibration, validateCalibration, type CalibrationInput,
-} from '@/module/checklist/calibration/CalibrationFields'
+} from '@/module/checklist/calibration/calibration-fields'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

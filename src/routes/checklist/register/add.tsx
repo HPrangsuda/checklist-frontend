@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import {
   CalibrationFields, calibrationToDTO, emptyCalibration, validateCalibration, type CalibrationInput,
-} from '@/module/checklist/calibration/CalibrationFields'
+} from '@/module/checklist/calibration/calibration-fields'
 
 export const Route = createFileRoute('/checklist/register/add')({
   component: RouteComponent,

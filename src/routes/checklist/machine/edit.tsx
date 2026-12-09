@@ -16,8 +16,7 @@ import { useAuth } from '@/core/contexts/auth-context'
 import {
   CalibrationFields, calibrationFromApi, calibrationToDTO,
   emptyCalibration, validateCalibration, type CalibrationInput,
-} from '@/components/form/CalibrationFields'
-
+} from '@/module/checklist/calibration/calibration-fields'
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface FileUploadResponse {
