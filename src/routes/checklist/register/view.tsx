@@ -9,6 +9,7 @@ import { api } from '@/core/interceptor/api.interceptor'
 import { useTranslation } from '@/core/contexts/language-context'
 import { toast } from 'sonner'
 import { RejectRegisterSheet } from '@/module/checklist/register/reject-register-sheet'
+import { useAuth } from '@/core/contexts/auth-context'
 
 export const Route = createFileRoute('/checklist/register/view')({
   component: RegisterView,
@@ -525,6 +526,9 @@ function RegisterView() {
   const { id }  = useSearch({ from: '/checklist/register/view' })
   const { t }   = useTranslation('checklist')
   const router  = useRouter()
+  const { user } = useAuth()
+  // ปุ่ม "ปฏิเสธ" / "เพิ่มเครื่องจักร" เฉพาะ ADMIN (ระหว่างโหลด user = ไม่แสดง)
+  const isAdmin = user?.role === 'ADMIN'
 
   const [record,     setRecord]     = useState<RegisterRequest | null>(null)
   const [loading,    setLoading]    = useState(true)
@@ -612,7 +616,7 @@ function RegisterView() {
             <Badge variant="outline" className="gap-1.5 py-1.5 px-3 bg-red-100 text-red-800 border-red-300 dark:bg-red-900/30 dark:text-red-300">
               <XCircle className="h-4 w-4" />{t('status_reject')}
             </Badge>
-          ) : (
+          ) : isAdmin ? (
             <div className="flex items-center gap-2">
               <Button
                 variant="outline"
@@ -626,7 +630,7 @@ function RegisterView() {
                 <Plus className="h-4 w-4" />{t('add_machine')}
               </Button>
             </div>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -832,13 +836,15 @@ function RegisterView() {
 
       </div>
 
-      <RejectRegisterSheet
-        registerId={id}
-        machineName={record.machineName}
-        open={rejectOpen}
-        onOpenChange={setRejectOpen}
-        onRejected={fetchData}
-      />
+      {isAdmin && (
+        <RejectRegisterSheet
+          registerId={id}
+          machineName={record.machineName}
+          open={rejectOpen}
+          onOpenChange={setRejectOpen}
+          onRejected={fetchData}
+        />
+      )}
     </div>
   )
 }
