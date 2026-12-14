@@ -526,9 +526,9 @@ function RegisterView() {
   const { id }  = useSearch({ from: '/checklist/register/view' })
   const { t }   = useTranslation('checklist')
   const router  = useRouter()
-  const { user } = useAuth()
-  // ปุ่ม "ปฏิเสธ" / "เพิ่มเครื่องจักร" เฉพาะ ADMIN (ระหว่างโหลด user = ไม่แสดง)
-  const isAdmin = user?.role === 'ADMIN'
+  const { role } = useAuth()
+  // ปุ่ม "ปฏิเสธ" / "เพิ่มเครื่องจักร" เฉพาะ ADMIN
+  const isAdmin = role === 'ADMIN'
 
   const [record,     setRecord]     = useState<RegisterRequest | null>(null)
   const [loading,    setLoading]    = useState(true)

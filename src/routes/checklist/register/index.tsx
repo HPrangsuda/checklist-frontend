@@ -152,13 +152,13 @@ function DataTbl() {
         <div className="text-sm">{row.original.createdBy?.name ?? '-'}</div>
       ),
     },
-    // ── สถานะ: ทุก role เห็นว่าถูกปฏิเสธหรือไม่ / ADMIN เห็นจำนวนเครื่องจักรเพิ่ม ──
-    {
+    // ── สถานะ: แสดงเฉพาะ ADMIN ──
+    ...(isAdmin ? [{
       id: 'status',
-      header: isAdmin ? t('add_machine_status') : t('status'),
-      cell: ({ row }) => <StatusBadge row={row.original} showMachineCount={isAdmin} />,
+      header: t('add_machine_status'),
+      cell: ({ row }) => <StatusBadge row={row.original} showMachineCount />,
       size: 160,
-    },
+    } satisfies ColumnDef<RegisterDTO>] : []),
   ]
 
   // ─── Effects ──────────────────────────────────────────────────────────────
